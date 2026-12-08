@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import os
 import queue
+import re
 import threading
 import webbrowser
 from pathlib import Path
 from tkinter import BOTH, END, LEFT, RIGHT, X, StringVar, Text, filedialog, ttk
 
 from cli import slugify
+from commentary import add_commentary
 from downloader import DownloadFailed, download_video
 from paths import Cancelled, ToolMissing, require_ffmpeg
 from processor import ProcessingError, make_clips
@@ -53,11 +55,11 @@ class App:
         optrow = ttk.Frame(outer)
         optrow.pack(fill=X, pady=(0, 4))
         ttk.Label(optrow, text="Quality:", width=12).pack(side=LEFT)
-        self.res_var = StringVar(value="720p")
+        self.res_var = StringVar(value="1080p")
         ttk.Combobox(optrow, textvariable=self.res_var, values=("720p", "1080p"),
                      state="readonly", width=7).pack(side=LEFT, padx=(0, 16))
         ttk.Label(optrow, text="Seconds per clip:").pack(side=LEFT)
-        self.clip_len_var = StringVar(value="180")
+        self.clip_len_var = StringVar(value="179")
         ttk.Spinbox(optrow, from_=15, to=3600, increment=15, textvariable=self.clip_len_var,
                     width=6).pack(side=LEFT, padx=(6, 16))
         ttk.Label(optrow, text="Output:").pack(side=LEFT)
@@ -68,18 +70,36 @@ class App:
         subrow = ttk.Frame(outer)
         subrow.pack(fill=X, pady=(0, 8))
         import tkinter as _tk
-        self.sub_var = _tk.BooleanVar(value=False)
+        self.sub_var = _tk.BooleanVar(value=True)
         ttk.Checkbutton(subrow, text="Add subtitles automatically",
                         variable=self.sub_var,
                         command=self._on_sub_toggle).pack(side=LEFT)
         ttk.Label(subrow, text="   Model:").pack(side=LEFT)
-        self.sub_model_var = StringVar(value="tiny")
+        self.sub_model_var = StringVar(value="base")
         self.sub_model_cb = ttk.Combobox(
             subrow, textvariable=self.sub_model_var,
             values=("tiny", "base", "small", "medium"),
-            state="disabled", width=7)
+            state="readonly", width=7)
         self.sub_model_cb.pack(side=LEFT, padx=(4, 16))
-        ttk.Label(subrow, text="(tiny=fast, medium=most accurate)").pack(side=LEFT)
+        ttk.Label(subrow, text="Language:").pack(side=LEFT)
+        self.lang_var = StringVar(value="auto")
+        ttk.Combobox(subrow, textvariable=self.lang_var,
+                     values=("auto", "english", "amharic", "oromo", "arabic",
+                             "french", "spanish", "portuguese", "swahili", "somali"),
+                     state="readonly", width=10).pack(side=LEFT, padx=4)
+
+        look = ttk.Frame(outer)
+        look.pack(fill=X, pady=(0, 8))
+        self.layout_var = StringVar(value="zoom")
+        self.head_var, self.skip_a, self.skip_b = StringVar(), StringVar(value="0"), StringVar(value="0")
+        ttk.Label(look, text="Layout:").pack(side=LEFT)
+        ttk.Combobox(look, textvariable=self.layout_var, values=("zoom", "fill", "fit"),
+                     state="readonly", width=5).pack(side=LEFT, padx=(4, 10))
+        ttk.Label(look, text="Headline:").pack(side=LEFT)
+        ttk.Entry(look, textvariable=self.head_var, width=24).pack(side=LEFT, fill=X, expand=True, padx=4)
+        for label, var in (("Skip start (s):", self.skip_a), ("Skip end (s):", self.skip_b)):
+            ttk.Label(look, text=label).pack(side=LEFT)
+            ttk.Entry(look, textvariable=var, width=4).pack(side=LEFT, padx=4)
 
         self.status_var = StringVar(value="Ready.")
         ttk.Label(outer, textvariable=self.status_var, font=("Segoe UI", 10)).pack(anchor="w")
@@ -103,6 +123,8 @@ class App:
         self.file_btn = ttk.Button(btnrow, text="Use a local video file...",
                                    command=self.use_local_file)
         self.file_btn.pack(side=RIGHT)
+
+        ttk.Button(btnrow, text="Add my commentary", command=self.commentary).pack(side=LEFT, padx=8)
 
         self.root.after(100, self._drain_queue)
         self.log_line(f"Clips are saved to: {self.out_var.get()}")
@@ -159,6 +181,18 @@ class App:
         except ValueError:
             self.status_var.set("Seconds per clip must be a number.")
             return
+        try:
+            self.look = dict(sub_language={"english": "en", "amharic": "am",
+                                           "oromo": "om", "arabic": "ar",
+                                           "french": "fr", "spanish": "es",
+                                           "portuguese": "pt", "swahili": "sw",
+                                           "somali": "so"}.get(self.lang_var.get()),
+                             layout=self.layout_var.get(), headline=self.head_var.get().strip(),
+                             skip_start=float(self.skip_a.get() or 0),
+                             skip_end=float(self.skip_b.get() or 0))
+        except ValueError:
+            self.status_var.set("Skip values must be numbers.")
+            return
         self.stop_flag = False
         self.bar["value"] = 0
         self.start_btn.configure(state="disabled")
@@ -171,6 +205,26 @@ class App:
                                       Path(self.out_var.get()),
                                       self.sub_var.get(),
                                       self.sub_model_var.get()), daemon=True)
+        self.worker.start()
+
+    def commentary(self) -> None:
+        if self.worker and self.worker.is_alive():
+            return
+        folder = filedialog.askdirectory(title="Choose the folder with your clips",
+                                         initialdir=str(self.last_out_dir or self.out_var.get()))
+        if not folder:
+            return
+
+        def work():
+            try:
+                n = add_commentary(*require_ffmpeg(), Path(folder),
+                                   lambda t, f: self.q.put(("stage", t, f)))
+                self.q.put(("done", n, str(Path(folder) / "final")))
+            except (ToolMissing, ProcessingError) as exc:
+                self.q.put(("failed", str(exc)))
+
+        self.start_btn.configure(state="disabled")
+        self.worker = threading.Thread(target=work, daemon=True)
         self.worker.start()
 
     def stop(self) -> None:
@@ -194,6 +248,9 @@ class App:
                 send("bar", 0)
                 def dl_status(text):
                     send("status", text[:80])
+                    found = re.search(r"([\d.]+)%", text)
+                    if found:
+                        send("bar", float(found[1]))
                 max_h = 1080 if res == "1080p" else 720
                 src, title = download_video(target, tmp, max_h, ffmpeg.parent,
                                              on_status=dl_status,
@@ -213,11 +270,13 @@ class App:
             clips = make_clips(ffmpeg, ffprobe, src, out_dir,
                                clip_length=clip_len, res=res,
                                log=lambda m: send("log", m),
-                               on_clip=clip_progress,
+                               on_stage=lambda t, f: send("stage", t, f),
                                on_sub=sub_progress if do_subtitles else None,
                                should_stop=lambda: self.stop_flag,
                                subtitles=do_subtitles,
-                               sub_model=sub_model)
+                               sub_model=sub_model,
+                               url="" if is_file else target,
+                               **{**self.look, "headline": self.look["headline"] or title})
 
             if not is_file:
                 src.unlink(missing_ok=True)
@@ -225,6 +284,9 @@ class App:
                     tmp.rmdir()
                 except OSError:
                     pass
+            (out_dir / "commentary").mkdir(exist_ok=True)
+            send("log", "To add your voice: record while watching, save as commentary/clip_001.m4a, "
+                        "then press 'Add my commentary'.")
             send("done", len(clips), str(out_dir))
         except Cancelled:
             send("cancelled")
@@ -245,6 +307,9 @@ class App:
                     self.log_line(str(msg[1]))
                 elif kind == "status":
                     self.status_var.set(str(msg[1]))
+                elif kind == "stage":
+                    self.status_var.set(msg[1])
+                    self.bar["value"] = msg[2] * 100
                 elif kind == "bar":
                     self.bar["value"] = float(msg[1])
                 elif kind == "clip":

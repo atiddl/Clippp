@@ -6,11 +6,15 @@ FFmpeg streams frames disk -> decoder -> filter -> encoder -> disk; Python never
 from __future__ import annotations
 
 import json
+import re
+import shutil
 import subprocess
 import tempfile
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
-from paths import Cancelled
+from paths import Cancelled, resource_path
 
 RESOLUTIONS = {"720p": (720, 1280), "1080p": (1080, 1920)}
 
@@ -44,43 +48,68 @@ def plan_clips(duration: float, clip_length: int, min_length: float) -> list[tup
     return clips
 
 
-def build_filter_graph(out_w: int, out_h: int, fps: int, blur: float, darken: float) -> str:
-    """Lightweight blurred-background layout (see README for the math)."""
-    k = 4                                              # blur on a 1/4-size copy
-    sw, sh = out_w // k, out_h // k
-    radius = max(1, round(blur / k))                   # default blur 40 -> boxblur=10:2
-    fps_f = f"fps={fps}," if fps else ""
+def build_filter_graph(out_w: int, out_h: int, fps: int, blur: float, darken: float,
+                       layout: str) -> str:
+    """zoom: big square crop on blur. fill: full-screen crop. fit: whole frame on blur."""
+    head = f"[0:v]{f'fps={fps},' if fps else ''}setsar=1"
+    cover = f"scale={out_w}:{out_h}:force_original_aspect_ratio=increase,crop={out_w}:{out_h}"
+    text = "ass=subs.ass:fontsdir=fonts,format=yuv420p[v]"
+    if layout == "fill":
+        return f"{head},{cover},{text}"
+    sw, sh = out_w // 4, out_h // 4
+    crop = "crop='min(iw,ih)':ih," if layout == "zoom" else ""
     return ";".join([
-        f"[0:v]{fps_f}setsar=1,split=2[bg_in][fg_in]",
-        f"[bg_in]scale={sw}:{sh}:force_original_aspect_ratio=increase:flags=fast_bilinear,"
-        f"crop={sw}:{sh},boxblur={radius}:2,scale={out_w}:{out_h}:flags=bilinear,"
-        f"eq=brightness=-{darken:.3f}[bg]",
-        f"[fg_in]scale={out_w}:-2[fg]",
-        "[bg][fg]overlay=(W-w)/2:(H-h)/2,format=yuv420p[v]",
+        f"{head},split=2[b][f]",
+        f"[b]scale={sw}:{sh}:force_original_aspect_ratio=increase,crop={sw}:{sh},"
+        f"boxblur={max(1, round(blur / 4))}:2,scale={out_w}:{out_h},eq=brightness=-{darken:.3f}[bg]",
+        f"[f]{crop}scale={out_w}:-2[fg]",
+        f"[bg][fg]overlay=(W-w)/2:(H-h)/2,{text}",
     ])
+
+
+def sponsorblock_trim(url: str, duration: float) -> tuple[float, float]:
+    """(start, end) after removing intro/outro marked by SponsorBlock users, if any."""
+    start, end = 0.0, duration
+    m = re.search(r"(?:v=|youtu\.be/|shorts/|live/|embed/)([\w-]{11})", url)
+    if not m:
+        return start, end
+    query = urllib.parse.urlencode({"videoID": m[1], "categories": '["intro","outro"]'})
+    try:
+        with urllib.request.urlopen(f"https://sponsor.ajay.app/api/skipSegments?{query}",
+                                    timeout=10) as r:
+            for item in json.load(r):
+                a, b = item["segment"]
+                if item["category"] == "intro" and b <= min(120, duration / 3):
+                    start = max(start, b)
+                elif item["category"] == "outro" and a >= duration / 2:
+                    end = min(end, a)
+    except (OSError, ValueError, KeyError):
+        pass                                           # 404 = nobody has marked this video
+    return start, end
 
 
 def render_clip(ffmpeg: Path, src: Path, dst: Path, start: float, length: float, *,
                 out_w: int, out_h: int, fps: int, blur: float, darken: float,
-                threads: int, preset: str, crf: int,
+                threads: int, preset: str, crf: int, layout: str, workdir: Path,
                 on_progress=None, should_stop=None) -> None:
     cmd = [
         str(ffmpeg), "-hide_banner", "-nostdin", "-y", "-loglevel", "error",
         "-threads", str(threads),                      # decoder threads
-        "-ss", f"{start:.3f}", "-i", str(src), "-t", f"{length:.3f}",
+        "-ss", f"{start:.3f}", "-i", str(src.resolve()), "-t", f"{length:.3f}",
         "-filter_threads", "1", "-filter_complex_threads", "1",
-        "-filter_complex", build_filter_graph(out_w, out_h, fps, blur, darken),
+        "-filter_complex", build_filter_graph(out_w, out_h, fps, blur, darken, layout),
         "-map", "[v]", "-map", "0:a:0?",
         "-c:v", "libx264", "-preset", preset, "-crf", str(crf),
         "-threads", str(threads),                      # encoder threads
         "-x264-params", "rc-lookahead=10:ref=2",       # small look-ahead = small buffers
-        "-c:a", "aac", "-b:a", "128k", "-ar", "44100",
+        "-af", "loudnorm=I=-14:TP=-1.5:LRA=11",
+        "-c:a", "aac", "-b:a", "160k", "-ar", "48000",
         "-movflags", "+faststart",
-        "-progress", "pipe:1", "-nostats", str(dst),
+        "-progress", "pipe:1", "-nostats", str(dst.resolve()),
     ]
     with tempfile.TemporaryFile("w+") as err:          # errors go to a file, not RAM
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err,
-                                stdin=subprocess.DEVNULL, text=True)
+                                stdin=subprocess.DEVNULL, text=True, cwd=workdir)
         stopped = False
         try:
             for line in proc.stdout:
@@ -112,41 +141,84 @@ def render_clip(ffmpeg: Path, src: Path, dst: Path, start: float, length: float,
 
 
 def make_clips(ffmpeg: Path, ffprobe: Path, src: Path, out_dir: Path, *,
-               clip_length: int = 180, min_length: float = 0, res: str = "720p",
+               clip_length: int = 179, min_length: float = 20, res: str = "1080p",
                fps: int = 30, blur: float = 40, darken: float = 0.15,
-               threads: int = 2, preset: str = "veryfast", crf: int = 23,
+               threads: int = 2, preset: str = "veryfast", crf: int = 21,
                log=print, on_clip=None, on_sub=None, should_stop=None,
-               subtitles: bool = False, sub_model: str = "tiny",
-               sub_language: str | None = None,
-               intro_grace: float = 3.0, outro_grace: float = 3.0) -> list[Path]:
-    out_w, out_h = RESOLUTIONS[res]
-    plan = plan_clips(probe_duration(ffprobe, src), clip_length, min_length)
-    if not plan:
-        raise ProcessingError("Video is too short to produce any clip.")
-    out_dir.mkdir(parents=True, exist_ok=True)
-    made = []
-    for i, (start, length) in enumerate(plan, 1):
-        if should_stop and should_stop():
-            raise Cancelled("Stopped by user.")
-        log(f"Clip {i}/{len(plan)}  [{int(start // 60):02d}:{int(start % 60):02d} + {length:.0f}s]  rendering...")
-        dst = out_dir / f"clip_{i:03d}.mp4"
-        render_clip(ffmpeg, src, dst, start, length, out_w=out_w, out_h=out_h, fps=fps,
-                    blur=blur, darken=darken, threads=threads, preset=preset, crf=crf,
-                    on_progress=(lambda f, i=i, n=len(plan): on_clip(i, n, f))
-                    if on_clip else None,
-                    should_stop=should_stop)
-        if on_clip:
-            on_clip(i, len(plan), 1.0)
+               subtitles: bool = True, sub_model: str = "base",
+               sub_language: str | None = None, layout: str = "zoom",
+               headline: str = "", url: str = "",
+               skip_start: float = 0, skip_end: float = 0, on_stage=None) -> list[Path]:
+    from subtitler import build_ass, load_model, transcribe
 
-        if subtitles and dst.exists():
+    # ── language resolution ────────────────────────────────────────────────
+    # Standard Whisper (tiny/base/small/medium) natively supports Amharic ("am").
+    # No special model needed — the AFRICAN_MODEL was a 3 GB private HF download
+    # that requires auth and hangs without it, so we never use it.
+    # Oromo ("om") is not in standard Whisper; fall back to Somali ("so") which
+    # shares significant vocabulary and gives usable results.
+    LANG_MAP = {"am": "am", "om": "so"}
+    if sub_language in LANG_MAP:
+        sub_language = LANG_MAP[sub_language]
+        log(f"Language set to: {sub_language}")
+
+    # Auto-detect Amharic from headline if user left language on auto
+    if not sub_language and re.search(r"[\u1200-\u139f]", headline):
+        sub_language = "am"
+        log("Amharic script detected in headline — using Amharic transcription.")
+
+    out_w, out_h = RESOLUTIONS[res]
+    if 179 < clip_length <= 180:
+        clip_length = 179                              # stay safely inside the Shorts limit
+    duration = probe_duration(ffprobe, src)
+    if on_stage:
+        on_stage("Checking for intro/outro...", 0)
+    first, last = sponsorblock_trim(url, duration)
+    first, last = max(first, skip_start), min(last, duration - skip_end)
+    log(f"Using {first:.0f}s to {last:.0f}s of {duration:.0f}s (intro/outro removed).")
+    total = last - first
+    plan = plan_clips(total, clip_length, min_length if total > min_length else 0)
+    if not plan:
+        raise ProcessingError("Nothing left to clip. Check the skip values.")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        model = load_model(sub_model, threads, on_stage) if subtitles else None
+    except Exception as exc:
+        raise ProcessingError(
+            f"Could not load the speech model '{sub_model}'.\n\n{exc}"
+        ) from exc
+    made = []
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        shutil.copytree(resource_path("fonts"), tmp / "fonts")
+        for i, (offset, length) in enumerate(plan, 1):
             if should_stop and should_stop():
                 raise Cancelled("Stopped by user.")
-            if on_sub:
-                on_sub(i, len(plan))
-            from subtitler import add_subtitles
-            add_subtitles(ffmpeg, dst, model_size=sub_model, language=sub_language,
-                          intro_grace=intro_grace, outro_grace=outro_grace,
-                          res=res, threads=threads, should_stop=should_stop, log=log)
-
-        made.append(dst)
+            start, words = first + offset, []
+            def step(name, frac, base, span, i=i):
+                if on_stage:
+                    on_stage(f"Clip {i}/{len(plan)}: {name} {frac * 100:.0f}%",
+                             (i - 1 + base + span * frac) / len(plan))
+            split = 0.4 if model else 0.0
+            if model:
+                step("listening", 0, 0, split)
+                if on_sub:
+                    on_sub(i, len(plan))
+                words = transcribe(ffmpeg, src, start, length, model, tmp,
+                                   sub_language, should_stop,
+                                   lambda f: step("listening", f, 0, split))
+            if model and not words:
+                log(f"No speech recognised in clip {i}.")
+            part = f"PART {i}/{len(plan)}" if len(plan) > 1 else ""
+            (tmp / "subs.ass").write_text(
+                build_ass(words, headline, part, length, layout), encoding="utf-8")
+            log(f"Clip {i}/{len(plan)} rendering...")
+            dst = out_dir / f"clip_{i:03d}.mp4"
+            render_clip(ffmpeg, src, dst, start, length, out_w=out_w, out_h=out_h, fps=fps,
+                        blur=blur, darken=darken, threads=threads, preset=preset, crf=crf,
+                        layout=layout, workdir=tmp,
+                        on_progress=lambda f, i=i: (step("rendering", f, split, 1 - split),
+                                    on_clip and on_clip(i, len(plan), f)),
+                        should_stop=should_stop)
+            made.append(dst)
     return made

@@ -1,71 +1,22 @@
-"""subtitler.py - word-level karaoke subtitles burned into each clip.
-
-Pipeline per clip:
-  1. Extract mono 16kHz WAV (FFmpeg, disk only).
-  2. Transcribe with faster-whisper, word_timestamps=True.
-  3. Group words into chunks of ≤ WORDS_PER_CHUNK.
-  4. For each chunk emit one ASS event per word:
-       - active word  → yellow  {\\c&H00FFFF&}word{\\r}
-       - other words  → white   default colour
-     The event spans only that word's duration, so the highlight moves
-     exactly as the person speaks — karaoke-style.
-  5. Burn the .ass into the clip via FFmpeg ass= filter.
-  6. Replace the original file.
-
-Intro/outro skip: any word whose midpoint falls inside the first
-`intro_grace` seconds or the last `outro_grace` seconds is silently dropped.
-"""
+"""subtitler.py - transcription plus the on-screen text (captions, headline, progress bar)."""
 from __future__ import annotations
 
+import re
 import subprocess
-import tempfile
+import textwrap
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List
 
 from paths import Cancelled
 
-# ── tunables ────────────────────────────────────────────────────────────────
-WORDS_PER_CHUNK = 3          # max words visible at once
-# ASS colours are &HAABBGGRR  (alpha, blue, green, red)
-COL_WHITE  = "&H00FFFFFF"    # all words default
-COL_YELLOW = "&H0000FFFF"    # active word highlight  (yellow in BGR = 00 FF FF)
-COL_OUTLINE = "&H00000000"   # black outline
+FONT = "Montserrat ExtraBold"
+ETH_FONT = "Noto Sans Ethiopic ExtraBold"
+SIZE = 100                      # on a 1080x1920 canvas; libass scales it for 720p
+YELLOW, WHITE = "&H00E5FF&", "&HFFFFFF&"
+CAPTION_Y = {"zoom": 1360, "fill": 1360, "fit": 1400}
 
-
-# ── ASS helpers ─────────────────────────────────────────────────────────────
-
-def _ass_ts(seconds: float) -> str:
-    """ASS timestamp  H:MM:SS.cc  (centiseconds)."""
-    cs = round(seconds * 100)
-    h, cs  = divmod(cs, 360_000)
-    m, cs  = divmod(cs, 6_000)
-    s, cs  = divmod(cs, 100)
-    return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
-
-
-def _ass_header(font_size: int, margin_v: int) -> str:
-    """Minimal ASS header with one style called Default."""
-    return (
-        "[Script Info]\n"
-        "ScriptType: v4.00+\n"
-        "Collisions: Normal\n"
-        "PlayResX: 720\n"
-        "PlayResY: 1280\n\n"
-        "[V4+ Styles]\n"
-        "Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,"
-        "OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,"
-        "ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,"
-        "Alignment,MarginL,MarginR,MarginV,Encoding\n"
-        f"Style: Default,Arial,{font_size},{COL_WHITE},{COL_WHITE},"
-        f"{COL_OUTLINE},&H00000000,"
-        f"1,0,0,0,100,100,0,0,1,3,1,2,10,10,{margin_v},1\n\n"
-        "[Events]\n"
-        "Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text\n"
-    )
-
-
-# ── word dataclass ───────────────────────────────────────────────────────────
 
 @dataclass
 class Word:
@@ -74,168 +25,125 @@ class Word:
     end: float
 
 
-# ── core builders ────────────────────────────────────────────────────────────
+def load_model(size: str, threads: int, on_stage=None):
+    from faster_whisper import WhisperModel
+    from huggingface_hub.constants import HF_HUB_CACHE
+    repo = size if "/" in size else f"Systran/faster-whisper-{size}"
+    folder = Path(HF_HUB_CACHE) / ("models--" + repo.replace("/", "--"))
+    total = {"tiny": 75, "base": 145, "small": 485, "medium": 1530}.get(size, 500)
+    done, began = threading.Event(), time.time()
 
-def _collect_words(segments, duration: float,
-                   intro_grace: float, outro_grace: float) -> List[Word]:
-    """Flatten all words from whisper segments, drop intro/outro, clean text."""
-    outro_start = duration - outro_grace
-    words: List[Word] = []
+    def watch():                      # shows the first-time download is still moving
+        while not done.wait(1):
+            try:
+                mb = sum(f.stat().st_size for f in folder.rglob("*")
+                         if f.is_file() and not f.is_symlink()) / 1e6
+            except OSError:
+                continue
+            on_stage(f"Speech model: {mb:.0f} of ~{total} MB, {time.time() - began:.0f}s",
+                     min(mb / total, 0.99))
+
+    if on_stage:
+        threading.Thread(target=watch, daemon=True).start()
+    try:
+        return WhisperModel(size, device="cpu", compute_type="int8", cpu_threads=threads)
+    finally:
+        done.set()
+
+
+def transcribe(ffmpeg: Path, src: Path, start: float, length: float, model, tmp: Path,
+               language=None, should_stop=None, on_progress=None) -> list[Word]:
+    wav = tmp / "audio.wav"
+    r = subprocess.run(
+        [str(ffmpeg), "-v", "error", "-nostdin", "-y", "-ss", f"{start:.3f}", "-t", f"{length:.3f}",
+         "-i", str(src), "-vn", "-ar", "16000", "-ac", "1", str(wav)],
+        capture_output=True, stdin=subprocess.DEVNULL)
+    if r.returncode != 0:
+        return []
+    segments, _ = model.transcribe(str(wav), language=language, word_timestamps=True,
+                                   vad_filter=True, beam_size=5,
+                                   condition_on_previous_text=False)
+    words = []
     for seg in segments:
-        ws = getattr(seg, "words", None) or []
-        for w in ws:
-            text = w.word.strip()
-            if not text:
-                continue
-            mid = (w.start + w.end) / 2
-            if mid < intro_grace or mid > outro_start:
-                continue
-            words.append(Word(text=text, start=w.start,
-                              end=max(w.end, w.start + 0.05)))
+        if should_stop and should_stop():
+            raise Cancelled("Stopped by user.")
+        if on_progress:
+            on_progress(min(seg.end / length, 1.0))
+        found = [Word(w.word.strip(), w.start, w.end) for w in seg.words or [] if w.word.strip()]
+        if not found:                 # no word timing: spread the sentence over its time span
+            parts = seg.text.split()
+            gap = (seg.end - seg.start) / max(1, len(parts))
+            found = [Word(t, seg.start + k * gap, seg.start + (k + 1) * gap)
+                     for k, t in enumerate(parts)]
+        words += found
     return words
 
 
-def _chunk_words(words: List[Word], chunk_size: int) -> List[List[Word]]:
-    """Split flat word list into groups of ≤ chunk_size."""
-    return [words[i:i + chunk_size] for i in range(0, len(words), chunk_size)]
+def _chunks(words: list[Word]):
+    """Up to 3 words / 16 letters; break on pauses and sentence ends."""
+    group: list[Word] = []
+    for w in words:
+        if group and (len(group) == 3 or w.start - group[-1].end > 0.45
+                      or group[-1].text[-1] in ".?!።፧"
+                      or len(" ".join(x.text for x in group + [w])) > 16):
+            yield group
+            group = []
+        group.append(w)
+    if group:
+        yield group
 
 
-def _build_ass(chunks: List[List[Word]], font_size: int, margin_v: int) -> str:
-    """
-    For each chunk, emit one ASS Dialogue line per word.
-    The active word is coloured yellow; the rest stay white (default colour).
-    Each line's Start/End = that word's exact timestamps → perfect sync.
-    """
-    header = _ass_header(font_size, margin_v)
-    events: list[str] = []
-
-    for chunk in chunks:
-        # Chunk display window: from first word start to last word end
-        chunk_start = chunk[0].start
-        chunk_end   = chunk[-1].end
-        texts = [w.text for w in chunk]
-
-        for active_idx, active_word in enumerate(chunk):
-            # Build the display line: highlight active word in yellow
-            parts = []
-            for j, word in enumerate(chunk):
-                if j == active_idx:
-                    parts.append(
-                        f"{{\\c{COL_YELLOW}}}{word.text}{{\\c{COL_WHITE}}}"
-                    )
-                else:
-                    parts.append(word.text)
-            line_text = " ".join(parts)
-
-            # This event is visible only during the active word's duration
-            t_start = _ass_ts(active_word.start)
-            t_end   = _ass_ts(active_word.end)
-
-            events.append(
-                f"Dialogue: 0,{t_start},{t_end},Default,,0,0,0,,{line_text}"
-            )
-
-    return header + "\n".join(events) + "\n"
+def _clean(text: str) -> str:
+    return text.replace("\\", "").replace("{", "").replace("}", "").upper()
 
 
-# ── public entry point ───────────────────────────────────────────────────────
+def _font(text: str) -> str:
+    """Montserrat has no Amharic letters, so switch font for Ethiopic script."""
+    return re.sub(r"([\u1200-\u139f\u2d80-\u2ddf]+)",
+                  lambda m: f"{{\\fn{ETH_FONT}}}{m[1]}{{\\fn{FONT}}}", text)
 
-def add_subtitles(
-    ffmpeg: Path,
-    clip: Path,
-    *,
-    model_size: str = "tiny",
-    language: str | None = None,
-    intro_grace: float = 3.0,
-    outro_grace: float = 3.0,
-    res: str = "720p",
-    threads: int = 2,
-    should_stop=None,
-    log=print,
-) -> None:
-    """Transcribe *clip* and burn word-level karaoke subtitles in-place."""
-    from faster_whisper import WhisperModel
 
-    if should_stop and should_stop():
-        raise Cancelled("Stopped by user.")
+def _ts(s: float) -> str:
+    cs = round(s * 100)
+    return f"{cs // 360000}:{cs // 6000 % 60:02d}:{cs // 100 % 60:02d}.{cs % 100:02d}"
 
-    font_size = 32 if res == "1080p" else 22
-    margin_v  = 90 if res == "1080p" else 60
 
-    log(f"  Transcribing {clip.name}...")
+def build_ass(words: list[Word], headline: str, part: str, length: float, layout: str) -> str:
+    out = [
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 1080\nPlayResY: 1920\nWrapStyle: 0\n",
+        "[V4+ Styles]\nFormat: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,"
+        "BackColour,Bold,Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,"
+        "Outline,Shadow,Alignment,MarginL,MarginR,MarginV,Encoding",
+        f"Style: Cap,{FONT},{SIZE},&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,"
+        "0,0,0,0,100,100,0,0,1,9,4,5,90,90,0,1",
+        f"Style: Head,{FONT},62,&H00000000,&H00000000,&H00FFFFFF,&H00FFFFFF,"
+        "0,0,0,0,100,100,0,0,3,14,0,2,90,90,0,1\n",
+        "[Events]\nFormat: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text",
+    ]
 
-    with tempfile.TemporaryDirectory() as tmp:
-        tmp = Path(tmp)
+    def event(a, b, style, text, layer=0):
+        out.append(f"Dialogue: {layer},{_ts(a)},{_ts(b)},{style},,0,0,0,,{text}")
 
-        # ── 1. extract audio ──────────────────────────────────────────────
-        wav = tmp / "audio.wav"
-        r = subprocess.run(
-            [str(ffmpeg), "-hide_banner", "-nostdin", "-y", "-loglevel", "error",
-             "-i", str(clip),
-             "-vn", "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", str(wav)],
-            stdin=subprocess.DEVNULL, capture_output=True, text=True,
-        )
-        if r.returncode != 0:
-            log(f"  [warn] Audio extraction failed: {r.stderr[-300:]}")
-            return
+    title = textwrap.wrap(_clean(headline), 24, max_lines=2, placeholder="...")
+    if title or part:
+        lines = title + ([part] if part else [])
+        event(0, length, "Head", r"{\pos(540,390)}" + r"\N".join(map(_font, lines)))
+    # progress bar growing left to right
+    bar_y = {"zoom": 1500, "fill": 1908, "fit": 1908}[layout]
+    event(0, length, "Cap",
+          rf"{{\an7\pos(0,{bar_y})\bord0\shad0\1c{YELLOW}\fscx0\t(0,{int(length * 1000)},\fscx100)\p1}}"
+          "m 0 0 l 1080 0 1080 12 0 12")
 
-        if should_stop and should_stop():
-            raise Cancelled("Stopped by user.")
-
-        # ── 2. transcribe with word timestamps ───────────────────────────
-        model = WhisperModel(model_size, device="cpu", compute_type="int8",
-                             num_workers=max(1, threads // 2))
-        segments_gen, info = model.transcribe(
-            str(wav),
-            language=language,
-            beam_size=5,
-            word_timestamps=True,          # ← essential for karaoke
-            vad_filter=True,
-            vad_parameters={"min_silence_duration_ms": 500},
-        )
-        segments = list(segments_gen)
-        duration = info.duration
-
-        if should_stop and should_stop():
-            raise Cancelled("Stopped by user.")
-
-        # ── 3. collect + filter words ─────────────────────────────────────
-        words = _collect_words(segments, duration, intro_grace, outro_grace)
-        if not words:
-            log(f"  No speech detected in {clip.name}, skipping subtitles.")
-            return
-
-        # ── 4. build ASS ──────────────────────────────────────────────────
-        chunks   = _chunk_words(words, WORDS_PER_CHUNK)
-        ass_text = _build_ass(chunks, font_size, margin_v)
-
-        ass_path = tmp / "subs.ass"
-        ass_path.write_text(ass_text, encoding="utf-8")
-
-        log(f"  Burning subtitles into {clip.name}...")
-
-        # ── 5. burn with FFmpeg ass= filter ──────────────────────────────
-        # ass= accepts the file path; on Windows forward-slashes work fine
-        ass_escaped = str(ass_path).replace("\\", "/").replace(":", "\\:")
-        out_tmp = clip.with_suffix(".subbed.mp4")
-
-        r2 = subprocess.run(
-            [str(ffmpeg), "-hide_banner", "-nostdin", "-y", "-loglevel", "error",
-             "-i", str(clip),
-             "-vf", f"ass='{ass_escaped}'",
-             "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-             "-threads", str(threads),
-             "-c:a", "copy",
-             "-movflags", "+faststart",
-             str(out_tmp)],
-            stdin=subprocess.DEVNULL, capture_output=True, text=True,
-        )
-        if r2.returncode != 0:
-            out_tmp.unlink(missing_ok=True)
-            log(f"  [warn] Subtitle burn failed: {r2.stderr[-500:]}")
-            return
-
-    # ── 6. replace original ───────────────────────────────────────────────
-    clip.unlink()
-    out_tmp.rename(clip)
-    log(f"  Subtitles done: {clip.name}")
+    groups = list(_chunks(words))
+    for g, group in enumerate(groups):
+        limit = groups[g + 1][0].start if g + 1 < len(groups) else length
+        for i, word in enumerate(group):
+            end = group[i + 1].start if i + 1 < len(group) else min(word.end + 0.25, limit)
+            if end <= word.start:
+                continue
+            pop = r"\fscx80\fscy80\t(0,90,\fscx100\fscy100)" if i == 0 else ""
+            text = " ".join(
+                f"{{\\c{YELLOW}}}{_font(_clean(x.text))}{{\\c{WHITE}}}" if j == i else _font(_clean(x.text))
+                for j, x in enumerate(group))
+            event(word.start, end, "Cap", f"{{\\pos(540,{CAPTION_Y[layout]}){pop}}}{text}", 1)
+    return "\n".join(out) + "\n"
