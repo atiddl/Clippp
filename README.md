@@ -1,35 +1,29 @@
-# YouTube -> Vertical 9:16 Clipper
+# YTClipper - YouTube -> vertical 9:16 clips (low-RAM)
 
-Downloads a YouTube video, lays the 16:9 footage over a blurred, zoomed copy of itself
-(1080x1920) and cuts it into 180-second clips: `clip_001.mp4`, `clip_002.mp4`, ...
-
-## Setup
-1. Python 3.9+
-2. FFmpeg (must include `ffprobe`):
-   - Windows: `winget install Gyan.FFmpeg`
-   - macOS: `brew install ffmpeg`
-   - Ubuntu/Debian: `sudo apt install ffmpeg`
-3. `pip install -r requirements.txt`
-
-## Usage
     python cli.py "https://www.youtube.com/watch?v=VIDEO_ID"
-    python cli.py URL -o out --min-length 60 --cleanup
-    python cli.py URL --clip-length 90 --fps 0 --blur 60
+    python cli.py URL --res 1080p --threads 4 --min-length 60
+    python cli.py --file myvideo.mp4            # skip the download
 
-| Flag | Meaning |
-|---|---|
-| `--clip-length N` | seconds per clip (default 180) |
-| `--min-length N` | drop the final clip if shorter than N s (default 0 = keep it) |
-| `--fps N` | output fps (default 30, 0 = source) |
-| `--blur`, `--darken` | background look |
-| `--max-height N` | cap download resolution (default 1080) |
-| `--cleanup` | delete the full-length download afterwards |
+Clips land in `output/<video title>/clip_001.mp4 ...` (next to the .exe, or the current folder).
+The temporary download is deleted afterwards unless you pass `--keep-source`.
 
-Output goes to `clips/<video_title>/`.
+## Run from Python
+1. `pip install -r requirements.txt`
+2. FFmpeg + ffprobe on PATH, or `ffmpeg.exe`/`ffprobe.exe` in the project folder.
 
-## The filter_complex
-    [0:v]fps=30,setsar=1,split=2[bg_in][fg_in];
-    [bg_in]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,
-           gblur=sigma=10:steps=2,scale=1080:1920,eq=brightness=-0.150[bg];
-    [fg_in]scale=1080:-2[fg];
-    [bg][fg]overlay=(W-w)/2:(H-h)/2,format=yuv420p[v]
+## Build the Windows .exe
+Run these on **Windows** (PyInstaller builds for the OS it runs on):
+
+    python -m venv .venv
+    .venv\Scripts\activate
+    pip install -r requirements.txt pyinstaller
+    pyinstaller --onefile --name YTClipper --collect-all yt_dlp cli.py
+
+(or just double-click `build_exe.bat`). Result: `dist\YTClipper.exe`.
+Copy `ffmpeg.exe` and `ffprobe.exe` into the same folder as the .exe.
+
+Optional - bundle FFmpeg inside the .exe (adds ~100 MB, slower start):
+
+    pyinstaller --onefile --name YTClipper --collect-all yt_dlp --add-binary "ffmpeg.exe;." --add-binary "ffprobe.exe;." cli.py
+
+Faster start-up alternative: replace `--onefile` with `--onedir` and ship the whole `dist\YTClipper` folder.

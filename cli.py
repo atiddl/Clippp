@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""cli.py - YouTube -> 9:16 blurred-background 3-minute clips."""
+"""cli.py - YouTube -> 9:16 blurred-background 3-minute clips (low-RAM, PyInstaller-friendly)."""
 from __future__ import annotations
 
 import argparse
 import re
-import shutil
 import sys
 from pathlib import Path
 
 from downloader import DownloadFailed, download_video
-from processor import ProcessingError, check_ffmpeg, make_clips
+from paths import ToolMissing, app_dir, is_frozen, require_ffmpeg
+from processor import ProcessingError, make_clips
 
 
 def slugify(text: str) -> str:
@@ -17,47 +17,81 @@ def slugify(text: str) -> str:
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Split a YouTube video into vertical 9:16 clips "
-                                            "with a blurred-background layout.")
-    p.add_argument("url", help="YouTube URL")
-    p.add_argument("-o", "--output", type=Path, default=Path("clips"), help="output root folder")
-    p.add_argument("--workdir", type=Path, default=Path(".clipper_tmp"),
-                   help="where the full-length download is stored")
+    p = argparse.ArgumentParser(prog="YTClipper",
+                                description="Split a YouTube video into vertical 9:16 clips.")
+    p.add_argument("url", nargs="?", help="YouTube URL (omit to be asked)")
+    p.add_argument("--file", type=Path, help="use a local video instead of downloading")
+    p.add_argument("-o", "--output", type=Path, default=app_dir() / "output",
+                   help="output folder (default: ./output next to the .exe)")
+    p.add_argument("--res", choices=["720p", "1080p"], default="720p",
+                   help="output size: 720p=720x1280 (default, light) or 1080p=1080x1920")
     p.add_argument("--clip-length", type=int, default=180, help="seconds per clip (default 180)")
     p.add_argument("--min-length", type=float, default=0,
-                   help="drop a final clip shorter than this many seconds (default 0 = keep it)")
-    p.add_argument("--fps", type=int, default=30, help="output fps; 0 = keep source fps")
-    p.add_argument("--max-height", type=int, default=1080, help="max source height to download")
-    p.add_argument("--blur", type=float, default=40, help="background blur sigma (default 40)")
-    p.add_argument("--darken", type=float, default=0.15, help="background darkening 0-1 (default 0.15)")
-    p.add_argument("--crf", type=int, default=20, help="x264 quality, lower = better (default 20)")
-    p.add_argument("--preset", default="veryfast", help="x264 preset (default veryfast)")
-    p.add_argument("--cleanup", action="store_true", help="delete the full-length download when done")
+                   help="skip a final clip shorter than this many seconds (default 0 = keep)")
+    p.add_argument("--threads", type=int, default=2, help="CPU threads for FFmpeg (default 2)")
+    p.add_argument("--preset", default="veryfast",
+                   choices=["ultrafast", "superfast", "veryfast", "faster", "fast", "medium"],
+                   help="x264 speed preset (default veryfast; superfast is lighter)")
+    p.add_argument("--crf", type=int, default=23, help="quality, lower = better (default 23)")
+    p.add_argument("--fps", type=int, default=30, help="output fps, 0 = source fps")
+    p.add_argument("--blur", type=float, default=40, help="background blur strength (default 40)")
+    p.add_argument("--darken", type=float, default=0.15, help="background darkening 0-1")
+    p.add_argument("--keep-source", action="store_true",
+                   help="keep the downloaded full video (default: delete it afterwards)")
     return p.parse_args()
+
+
+def run(args: argparse.Namespace) -> int:
+    ffmpeg, ffprobe = require_ffmpeg()
+    tmp = app_dir() / "temp"
+    downloaded = False
+
+    if args.file:
+        src, title = args.file, args.file.stem
+        if not src.is_file():
+            raise ProcessingError(f"File not found: {src}")
+    else:
+        print("[1/2] Downloading (to disk)...")
+        max_h = 1080 if args.res == "1080p" else 720
+        src, title = download_video(args.url, tmp, max_h, ffmpeg.parent)
+        downloaded = True
+
+    out_dir = args.output / slugify(title)
+    print(f"[2/2] Rendering {args.res} clips -> {out_dir}")
+    try:
+        clips = make_clips(ffmpeg, ffprobe, src, out_dir, clip_length=args.clip_length,
+                           min_length=args.min_length, res=args.res, fps=args.fps,
+                           blur=args.blur, darken=args.darken, threads=args.threads,
+                           preset=args.preset, crf=args.crf)
+    finally:
+        if downloaded and not args.keep_source:
+            src.unlink(missing_ok=True)
+            try:
+                tmp.rmdir()
+            except OSError:
+                pass
+            print("Removed temporary source file.")
+    print(f"Done: {len(clips)} clip(s) saved in {out_dir}")
+    return 0
 
 
 def main() -> int:
     args = parse_args()
+    interactive = not args.url and not args.file     # e.g. exe was double-clicked
+    if interactive:
+        args.url = input("Paste a YouTube URL: ").strip()
+    code = 0
     try:
-        check_ffmpeg()
-        print("[1/2] Downloading...")
-        src, title = download_video(args.url, args.workdir, args.max_height)
-        out_dir = args.output / slugify(title)
-        print(f"[2/2] Rendering 1080x1920 clips -> {out_dir}")
-        clips = make_clips(src, out_dir, args.clip_length, args.min_length,
-                           args.fps, args.blur, args.darken, args.crf, args.preset)
-    except (DownloadFailed, ProcessingError) as exc:
+        code = run(args)
+    except (ToolMissing, DownloadFailed, ProcessingError) as exc:
         print(f"\nError: {exc}", file=sys.stderr)
-        return 1
+        code = 1
     except KeyboardInterrupt:
         print("\nCancelled.", file=sys.stderr)
-        return 130
-
-    if args.cleanup:
-        shutil.rmtree(args.workdir, ignore_errors=True)
-        print("Removed temporary download.")
-    print(f"Done: {len(clips)} clip(s) in {out_dir}")
-    return 0
+        code = 130
+    if interactive and is_frozen():
+        input("\nPress Enter to close...")
+    return code
 
 
 if __name__ == "__main__":
