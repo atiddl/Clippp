@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+"""gui.py - YTClipper simple desktop UI: paste a YouTube URL, press Start."""
+from __future__ import annotations
+
+import os
+import queue
+import threading
+import webbrowser
+from pathlib import Path
+from tkinter import BOTH, END, LEFT, RIGHT, X, StringVar, Text, filedialog, ttk
+
+from cli import slugify
+from downloader import DownloadFailed, download_video
+from paths import Cancelled, ToolMissing, require_ffmpeg
+from processor import ProcessingError, make_clips
+
+APP_NAME = "YTClipper"
+
+
+def default_output_dir() -> Path:
+    videos = Path.home() / "Videos"
+    base = videos if videos.is_dir() else Path.home()
+    return base / "YTClipper"
+
+
+class App:
+    def __init__(self, root) -> None:
+        self.root = root
+        root.title(APP_NAME)
+        root.minsize(560, 340)
+        root.geometry("640x400")
+
+        self.q: queue.Queue = queue.Queue()
+        self.stop_flag = False
+        self.worker: threading.Thread | None = None
+        self.last_out_dir: Path | None = None
+
+        outer = ttk.Frame(root, padding=16)
+        outer.pack(fill=BOTH, expand=True)
+
+        ttk.Label(outer, text="Paste a YouTube URL and press Start.",
+                 font=("Segoe UI", 13, "bold")).pack(anchor="w")
+
+        urlrow = ttk.Frame(outer)
+        urlrow.pack(fill=X, pady=(12, 4))
+        ttk.Label(urlrow, text="YouTube URL:", width=12).pack(side=LEFT)
+        self.url_var = StringVar()
+        self.url_entry = ttk.Entry(urlrow, textvariable=self.url_var, font=("Segoe UI", 11))
+        self.url_entry.pack(side=LEFT, fill=X, expand=True, padx=(0, 6))
+        self.url_entry.bind("<Return>", lambda _e: self.start())
+        ttk.Button(urlrow, text="Paste", command=self.paste_url).pack(side=LEFT)
+
+        optrow = ttk.Frame(outer)
+        optrow.pack(fill=X, pady=(0, 8))
+        ttk.Label(optrow, text="Quality:", width=12).pack(side=LEFT)
+        self.res_var = StringVar(value="720p")
+        ttk.Combobox(optrow, textvariable=self.res_var, values=("720p", "1080p"),
+                     state="readonly", width=7).pack(side=LEFT, padx=(0, 16))
+        ttk.Label(optrow, text="Seconds per clip:").pack(side=LEFT)
+        self.clip_len_var = StringVar(value="180")
+        ttk.Spinbox(optrow, from_=15, to=3600, increment=15, textvariable=self.clip_len_var,
+                    width=6).pack(side=LEFT, padx=(6, 16))
+        ttk.Label(optrow, text="Output:").pack(side=LEFT)
+        self.out_var = StringVar(value=str(default_output_dir()))
+        ttk.Entry(optrow, textvariable=self.out_var, width=28).pack(side=LEFT, padx=6)
+        ttk.Button(optrow, text="...", width=3, command=self.browse_output).pack(side=LEFT)
+
+        self.status_var = StringVar(value="Ready.")
+        ttk.Label(outer, textvariable=self.status_var, font=("Segoe UI", 10)).pack(anchor="w")
+
+        self.bar = ttk.Progressbar(outer, mode="determinate", maximum=100)
+        self.bar.pack(fill=X, pady=(8, 8))
+
+        self.log = Text(outer, height=8, wrap="word", state="disabled",
+                        font=("Consolas", 9))
+        self.log.pack(fill=BOTH, expand=True)
+
+        btnrow = ttk.Frame(outer)
+        btnrow.pack(fill=X, pady=(10, 0))
+        self.start_btn = ttk.Button(btnrow, text="Start", command=self.start)
+        self.start_btn.pack(side=LEFT)
+        self.stop_btn = ttk.Button(btnrow, text="Stop", command=self.stop, state="disabled")
+        self.stop_btn.pack(side=LEFT, padx=8)
+        self.open_btn = ttk.Button(btnrow, text="Open output folder",
+                                   command=self.open_output, state="disabled")
+        self.open_btn.pack(side=LEFT)
+        self.file_btn = ttk.Button(btnrow, text="Use a local video file...",
+                                   command=self.use_local_file)
+        self.file_btn.pack(side=RIGHT)
+
+        self.root.after(100, self._drain_queue)
+        self.log_line(f"Clips are saved to: {self.out_var.get()}")
+
+    # ---------- UI helpers ----------
+
+    def log_line(self, text: str) -> None:
+        self.log.configure(state="normal")
+        self.log.insert(END, text.rstrip() + "\n")
+        self.log.see(END)
+        self.log.configure(state="disabled")
+
+    def paste_url(self) -> None:
+        try:
+            clip = self.root.clipboard_get()
+        except Exception:
+            return
+        self.url_var.set(clip.strip())
+
+    def browse_output(self) -> None:
+        folder = filedialog.askdirectory(initialdir=self.out_var.get() or str(Path.home()))
+        if folder:
+            self.out_var.set(folder)
+
+    def use_local_file(self) -> None:
+        path = filedialog.askopenfilename(
+            title="Choose a video", filetypes=[("Videos", "*.mp4 *.mkv *.webm *.mov *.avi"), ("All files", "*.*")])
+        if path:
+            self.url_var.set(path)
+            self.log_line(f"Using local file: {path}")
+
+    def open_output(self) -> None:
+        folder = str(self.last_out_dir or self.out_var.get())
+        try:
+            os.startfile(folder)  # noqa: S606 - Windows-only convenience
+        except OSError:
+            webbrowser.open(folder)
+
+    # ---------- job control ----------
+
+    def start(self) -> None:
+        if self.worker and self.worker.is_alive():
+            return
+        target = self.url_var.get().strip().strip('"')
+        if not target:
+            self.status_var.set("Please paste a YouTube URL (or choose a local file) first.")
+            return
+        try:
+            clip_len = int(self.clip_len_var.get())
+        except ValueError:
+            self.status_var.set("Seconds per clip must be a number.")
+            return
+        self.stop_flag = False
+        self.bar["value"] = 0
+        self.start_btn.configure(state="disabled")
+        self.file_btn.configure(state="disabled")
+        self.stop_btn.configure(state="normal")
+        self.open_btn.configure(state="disabled")
+        self.status_var.set("Starting...")
+        self.worker = threading.Thread(
+            target=self._work, args=(target, clip_len, self.res_var.get(),
+                                      Path(self.out_var.get())), daemon=True)
+        self.worker.start()
+
+    def stop(self) -> None:
+        self.stop_flag = True
+        self.status_var.set("Stopping (this can take a few seconds)...")
+
+    def _work(self, target: str, clip_len: int, res: str, out_base: Path) -> None:
+        def send(*msg):
+            self.q.put(msg)
+        try:
+            ffmpeg, ffprobe = require_ffmpeg()
+            tmp = out_base / "_temp"
+            is_file = Path(target).is_file()
+
+            if is_file:
+                src, title = Path(target), Path(target).stem
+                send("log", f"Using local file: {src.name}")
+            else:
+                send("status", "Downloading video...")
+                send("bar", 0)
+                def dl_status(text):
+                    send("status", text[:80])
+                max_h = 1080 if res == "1080p" else 720
+                src, title = download_video(target, tmp, max_h, ffmpeg.parent,
+                                             on_status=dl_status,
+                                             should_stop=lambda: self.stop_flag)
+
+            out_dir = out_base / slugify(title)
+            send("log", f"Saving clips to: {out_dir}")
+            send("status", "Rendering clips...")
+
+            def clip_progress(i, n, frac):
+                send("clip", i, n, frac)
+
+            clips = make_clips(ffmpeg, ffprobe, src, out_dir,
+                               clip_length=clip_len, res=res,
+                               log=lambda m: send("log", m),
+                               on_clip=clip_progress,
+                               should_stop=lambda: self.stop_flag)
+
+            if not is_file:
+                src.unlink(missing_ok=True)
+                try:
+                    tmp.rmdir()
+                except OSError:
+                    pass
+            send("done", len(clips), str(out_dir))
+        except Cancelled:
+            send("cancelled")
+        except (ToolMissing, DownloadFailed, ProcessingError) as exc:
+            send("failed", str(exc))
+        except Exception:
+            import traceback
+            send("failed", "Unexpected error:\n" + traceback.format_exc()[-1500:])
+
+    # ---------- queue pump (runs on the Tk thread) ----------
+
+    def _drain_queue(self) -> None:
+        try:
+            while True:
+                msg = self.q.get_nowait()
+                kind = msg[0]
+                if kind == "log":
+                    self.log_line(str(msg[1]))
+                elif kind == "status":
+                    self.status_var.set(str(msg[1]))
+                elif kind == "bar":
+                    self.bar["value"] = float(msg[1])
+                elif kind == "clip":
+                    _, i, n, frac = msg
+                    done = (i - 1 + frac) / n
+                    self.bar["value"] = done * 100
+                    self.status_var.set(f"Clip {i} of {n} - {frac * 100:.0f}%")
+                elif kind == "done":
+                    self.log_line("Finished.")
+                    self.status_var.set(f"Done - {msg[1]} clip(s) saved.")
+                    self.bar["value"] = 100
+                    self.last_out_dir = Path(msg[2])
+                    self._finish()
+                elif kind == "cancelled":
+                    self.status_var.set("Cancelled.")
+                    self.log_line("Cancelled by user.")
+                    self._finish()
+                elif kind == "failed":
+                    self.log_line(str(msg[1]))
+                    self.status_var.set("Failed - see log below.")
+                    self._finish()
+        except queue.Empty:
+            pass
+        self.root.after(100, self._drain_queue)
+
+    def _finish(self) -> None:
+        self.start_btn.configure(state="normal")
+        self.file_btn.configure(state="normal")
+        self.stop_btn.configure(state="disabled")
+        self.open_btn.configure(state="normal")
+
+
+def main() -> None:
+    import tkinter as tk
+    root = tk.Tk()
+    try:
+        ttk.Style().theme_use("vista")
+    except Exception:
+        pass
+    App(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

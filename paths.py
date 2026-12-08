@@ -11,6 +11,10 @@ class ToolMissing(RuntimeError):
     pass
 
 
+class Cancelled(RuntimeError):
+    """The user pressed Stop."""
+
+
 def is_frozen() -> bool:
     return getattr(sys, "frozen", False)
 

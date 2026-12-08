@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 from downloader import DownloadFailed, download_video
-from paths import ToolMissing, app_dir, is_frozen, require_ffmpeg
+from paths import Cancelled, ToolMissing, app_dir, is_frozen, require_ffmpeg
 from processor import ProcessingError, make_clips
 
 
@@ -83,7 +83,7 @@ def main() -> int:
     code = 0
     try:
         code = run(args)
-    except (ToolMissing, DownloadFailed, ProcessingError) as exc:
+    except (ToolMissing, DownloadFailed, ProcessingError, Cancelled) as exc:
         print(f"\nError: {exc}", file=sys.stderr)
         code = 1
     except KeyboardInterrupt:

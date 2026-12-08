@@ -10,6 +10,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from paths import Cancelled
+
 RESOLUTIONS = {"720p": (720, 1280), "1080p": (1080, 1920)}
 
 
@@ -60,7 +62,8 @@ def build_filter_graph(out_w: int, out_h: int, fps: int, blur: float, darken: fl
 
 def render_clip(ffmpeg: Path, src: Path, dst: Path, start: float, length: float, *,
                 out_w: int, out_h: int, fps: int, blur: float, darken: float,
-                threads: int, preset: str, crf: int) -> None:
+                threads: int, preset: str, crf: int,
+                on_progress=None, should_stop=None) -> None:
     cmd = [
         str(ffmpeg), "-hide_banner", "-nostdin", "-y", "-loglevel", "error",
         "-threads", str(threads),                      # decoder threads
@@ -78,15 +81,30 @@ def render_clip(ffmpeg: Path, src: Path, dst: Path, start: float, length: float,
     with tempfile.TemporaryFile("w+") as err:          # errors go to a file, not RAM
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err,
                                 stdin=subprocess.DEVNULL, text=True)
-        for line in proc.stdout:
-            if line.startswith("out_time_us="):
-                try:
-                    done = int(line.split("=")[1]) / 1_000_000
-                    print(f"\r    {min(done / length, 1) * 100:5.1f}%", end="", flush=True)
-                except ValueError:
-                    pass
-        proc.wait()
-        print("\r    100.0%" if proc.returncode == 0 else "")
+        stopped = False
+        try:
+            for line in proc.stdout:
+                if line.startswith("out_time_us="):
+                    try:
+                        done = int(line.split("=")[1]) / 1_000_000
+                        frac = min(done / length, 1.0)
+                        if on_progress:
+                            on_progress(frac)
+                        else:
+                            print(f"\r    {frac * 100:5.1f}%", end="", flush=True)
+                    except ValueError:
+                        pass
+                if should_stop and should_stop():
+                    stopped = True
+                    break
+        finally:
+            if stopped:
+                proc.terminate()
+            proc.wait()
+        if stopped:
+            dst.unlink(missing_ok=True)
+            raise Cancelled("Stopped by user.")
+        print("\r    100.0%" if not on_progress and proc.returncode == 0 else "")
         if proc.returncode != 0:
             err.seek(0)
             dst.unlink(missing_ok=True)                # never leave a half-written clip
@@ -96,7 +114,8 @@ def render_clip(ffmpeg: Path, src: Path, dst: Path, start: float, length: float,
 def make_clips(ffmpeg: Path, ffprobe: Path, src: Path, out_dir: Path, *,
                clip_length: int = 180, min_length: float = 0, res: str = "720p",
                fps: int = 30, blur: float = 40, darken: float = 0.15,
-               threads: int = 2, preset: str = "veryfast", crf: int = 23) -> list[Path]:
+               threads: int = 2, preset: str = "veryfast", crf: int = 23,
+               log=print, on_clip=None, should_stop=None) -> list[Path]:
     out_w, out_h = RESOLUTIONS[res]
     plan = plan_clips(probe_duration(ffprobe, src), clip_length, min_length)
     if not plan:
@@ -104,10 +123,17 @@ def make_clips(ffmpeg: Path, ffprobe: Path, src: Path, out_dir: Path, *,
     out_dir.mkdir(parents=True, exist_ok=True)
     made = []
     for i, (start, length) in enumerate(plan, 1):
-        print(f"Processing clip {i} of {len(plan)}  "
-              f"[{int(start // 60):02d}:{int(start % 60):02d} + {length:.0f}s]")
+        if should_stop and should_stop():
+            raise Cancelled("Stopped by user.")
+        log(f"Processing clip {i} of {len(plan)}  "
+            f"[{int(start // 60):02d}:{int(start % 60):02d} + {length:.0f}s]")
         dst = out_dir / f"clip_{i:03d}.mp4"
         render_clip(ffmpeg, src, dst, start, length, out_w=out_w, out_h=out_h, fps=fps,
-                    blur=blur, darken=darken, threads=threads, preset=preset, crf=crf)
+                    blur=blur, darken=darken, threads=threads, preset=preset, crf=crf,
+                    on_progress=(lambda f, i=i, n=len(plan): on_clip(i, n, f))
+                    if on_clip else None,
+                    should_stop=should_stop)
+        if on_clip:
+            on_clip(i, len(plan), 1.0)
         made.append(dst)
     return made
