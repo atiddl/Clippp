@@ -27,8 +27,8 @@ class App:
     def __init__(self, root) -> None:
         self.root = root
         root.title(APP_NAME)
-        root.minsize(560, 340)
-        root.geometry("640x400")
+        root.minsize(560, 400)
+        root.geometry("700x460")
 
         self.q: queue.Queue = queue.Queue()
         self.stop_flag = False
@@ -51,7 +51,7 @@ class App:
         ttk.Button(urlrow, text="Paste", command=self.paste_url).pack(side=LEFT)
 
         optrow = ttk.Frame(outer)
-        optrow.pack(fill=X, pady=(0, 8))
+        optrow.pack(fill=X, pady=(0, 4))
         ttk.Label(optrow, text="Quality:", width=12).pack(side=LEFT)
         self.res_var = StringVar(value="720p")
         ttk.Combobox(optrow, textvariable=self.res_var, values=("720p", "1080p"),
@@ -64,6 +64,22 @@ class App:
         self.out_var = StringVar(value=str(default_output_dir()))
         ttk.Entry(optrow, textvariable=self.out_var, width=28).pack(side=LEFT, padx=6)
         ttk.Button(optrow, text="...", width=3, command=self.browse_output).pack(side=LEFT)
+
+        subrow = ttk.Frame(outer)
+        subrow.pack(fill=X, pady=(0, 8))
+        import tkinter as _tk
+        self.sub_var = _tk.BooleanVar(value=False)
+        ttk.Checkbutton(subrow, text="Add subtitles automatically",
+                        variable=self.sub_var,
+                        command=self._on_sub_toggle).pack(side=LEFT)
+        ttk.Label(subrow, text="   Model:").pack(side=LEFT)
+        self.sub_model_var = StringVar(value="tiny")
+        self.sub_model_cb = ttk.Combobox(
+            subrow, textvariable=self.sub_model_var,
+            values=("tiny", "base", "small", "medium"),
+            state="disabled", width=7)
+        self.sub_model_cb.pack(side=LEFT, padx=(4, 16))
+        ttk.Label(subrow, text="(tiny=fast, medium=most accurate)").pack(side=LEFT)
 
         self.status_var = StringVar(value="Ready.")
         ttk.Label(outer, textvariable=self.status_var, font=("Segoe UI", 10)).pack(anchor="w")
@@ -111,6 +127,10 @@ class App:
         if folder:
             self.out_var.set(folder)
 
+    def _on_sub_toggle(self) -> None:
+        state = "readonly" if self.sub_var.get() else "disabled"
+        self.sub_model_cb.configure(state=state)
+
     def use_local_file(self) -> None:
         path = filedialog.askopenfilename(
             title="Choose a video", filetypes=[("Videos", "*.mp4 *.mkv *.webm *.mov *.avi"), ("All files", "*.*")])
@@ -148,14 +168,17 @@ class App:
         self.status_var.set("Starting...")
         self.worker = threading.Thread(
             target=self._work, args=(target, clip_len, self.res_var.get(),
-                                      Path(self.out_var.get())), daemon=True)
+                                      Path(self.out_var.get()),
+                                      self.sub_var.get(),
+                                      self.sub_model_var.get()), daemon=True)
         self.worker.start()
 
     def stop(self) -> None:
         self.stop_flag = True
         self.status_var.set("Stopping (this can take a few seconds)...")
 
-    def _work(self, target: str, clip_len: int, res: str, out_base: Path) -> None:
+    def _work(self, target: str, clip_len: int, res: str, out_base: Path,
+              do_subtitles: bool = False, sub_model: str = "tiny") -> None:
         def send(*msg):
             self.q.put(msg)
         try:
@@ -183,11 +206,18 @@ class App:
             def clip_progress(i, n, frac):
                 send("clip", i, n, frac)
 
+            def sub_progress(i, n):
+                send("status", f"Transcribing clip {i} of {n}...")
+                send("log", f"Transcribing clip {i} of {n}...")
+
             clips = make_clips(ffmpeg, ffprobe, src, out_dir,
                                clip_length=clip_len, res=res,
                                log=lambda m: send("log", m),
                                on_clip=clip_progress,
-                               should_stop=lambda: self.stop_flag)
+                               on_sub=sub_progress if do_subtitles else None,
+                               should_stop=lambda: self.stop_flag,
+                               subtitles=do_subtitles,
+                               sub_model=sub_model)
 
             if not is_file:
                 src.unlink(missing_ok=True)

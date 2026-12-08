@@ -115,7 +115,10 @@ def make_clips(ffmpeg: Path, ffprobe: Path, src: Path, out_dir: Path, *,
                clip_length: int = 180, min_length: float = 0, res: str = "720p",
                fps: int = 30, blur: float = 40, darken: float = 0.15,
                threads: int = 2, preset: str = "veryfast", crf: int = 23,
-               log=print, on_clip=None, should_stop=None) -> list[Path]:
+               log=print, on_clip=None, on_sub=None, should_stop=None,
+               subtitles: bool = False, sub_model: str = "tiny",
+               sub_language: str | None = None,
+               intro_grace: float = 3.0, outro_grace: float = 3.0) -> list[Path]:
     out_w, out_h = RESOLUTIONS[res]
     plan = plan_clips(probe_duration(ffprobe, src), clip_length, min_length)
     if not plan:
@@ -125,8 +128,7 @@ def make_clips(ffmpeg: Path, ffprobe: Path, src: Path, out_dir: Path, *,
     for i, (start, length) in enumerate(plan, 1):
         if should_stop and should_stop():
             raise Cancelled("Stopped by user.")
-        log(f"Processing clip {i} of {len(plan)}  "
-            f"[{int(start // 60):02d}:{int(start % 60):02d} + {length:.0f}s]")
+        log(f"Clip {i}/{len(plan)}  [{int(start // 60):02d}:{int(start % 60):02d} + {length:.0f}s]  rendering...")
         dst = out_dir / f"clip_{i:03d}.mp4"
         render_clip(ffmpeg, src, dst, start, length, out_w=out_w, out_h=out_h, fps=fps,
                     blur=blur, darken=darken, threads=threads, preset=preset, crf=crf,
@@ -135,5 +137,16 @@ def make_clips(ffmpeg: Path, ffprobe: Path, src: Path, out_dir: Path, *,
                     should_stop=should_stop)
         if on_clip:
             on_clip(i, len(plan), 1.0)
+
+        if subtitles and dst.exists():
+            if should_stop and should_stop():
+                raise Cancelled("Stopped by user.")
+            if on_sub:
+                on_sub(i, len(plan))
+            from subtitler import add_subtitles
+            add_subtitles(ffmpeg, dst, model_size=sub_model, language=sub_language,
+                          intro_grace=intro_grace, outro_grace=outro_grace,
+                          res=res, threads=threads, should_stop=should_stop, log=log)
+
         made.append(dst)
     return made

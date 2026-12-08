@@ -29,6 +29,8 @@ pip install -r requirements.txt
 ```
 No git? Click the green **Code → Download ZIP** button on this page, extract it, then open a terminal inside the folder and run `pip install -r requirements.txt`.
 
+> `requirements.txt` installs **yt-dlp** (YouTube downloader), **faster-whisper** (AI transcription for subtitles), and **av** (audio decoder). First run may download the Whisper AI model (~40 MB for `tiny`).
+
 ### Step 4 — Run it
 ```
 python gui.py
@@ -45,9 +47,20 @@ Clips land in `Videos\YTClipper\<video title>\` on your computer.
 | Quality | 720p | 720p = faster/smaller, 1080p = sharper |
 | Seconds per clip | 180 | How long each clip is (3 min by default) |
 | Output folder | `~/Videos/YTClipper` | Where the clips are saved |
+| Add subtitles | off | Transcribes speech and burns styled captions into each clip |
+| Model | tiny | `tiny`=fast (good enough), `base`/`small`/`medium`=more accurate but slower |
 | "Use a local video file" button | — | Skip the download, clip a file you already have |
 | Stop button | — | Cancels cleanly mid-way |
 | "Open output folder" button | — | Opens the folder when done |
+
+### How subtitles work
+
+When "Add subtitles" is ticked, after each clip is rendered:
+1. The audio is extracted and transcribed with [faster-whisper](https://github.com/SYSTRAN/faster-whisper) (runs fully offline on CPU — no API key needed).
+2. Segments that fall in the **first 3 s** or **last 3 s** of the clip are dropped — this automatically skips intro/outro music or jingles.
+3. The captions are burned into the video as large white bold text with a black outline, centered at the bottom — the standard short-form look.
+
+The first time you tick the box, the Whisper model downloads once (~40 MB for `tiny`, ~150 MB for `small`). After that it's cached and works offline.
 
 ---
 
