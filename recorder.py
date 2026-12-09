@@ -152,11 +152,13 @@ class ScreenCapture:
 class VideoEncoder:
     """Receives PIL frames from a queue and encodes them to MP4 via FFmpeg."""
 
-    def __init__(self, output_path: Path, width: int, height: int, fps: int) -> None:
+    def __init__(self, output_path: Path, width: int, height: int,
+                 fps: int, crf: int = 18) -> None:
         self.output_path = output_path
         self.width = width
         self.height = height
         self.fps = fps
+        self.crf = crf
         self._queue: queue.Queue[Frame | None] = queue.Queue(maxsize=512)
         self._thread: threading.Thread | None = None
         self._proc: subprocess.Popen | None = None
@@ -175,8 +177,8 @@ class VideoEncoder:
             "-pix_fmt", "rgb24",
             "-r", str(self.fps),
             "-i", "pipe:0",
-            "-vcodec", "libx264", "-preset", "veryfast", "-crf", "18",
-            "-pix_fmt", "yuv420p",
+            "-vcodec", "libx264", "-preset", "veryfast", "-crf", str(self.crf),
+            "-pix_fmt", "yuv444p" if self.crf == 0 else "yuv420p",
             "-movflags", "+faststart",
             str(self.output_path),
         ]
@@ -403,6 +405,26 @@ class RecorderWindow:
                        activeforeground=FG, selectcolor="#444",
                        relief="flat").pack(side="left")
 
+        # ── quality row ────────────────────────────────────────────────
+        row2 = tk.Frame(self._root, bg=BG)
+        row2.pack(fill="x", padx=16, pady=(0, 6))
+        label(row2, "Quality:").pack(side="left")
+        self._quality_var = tk.StringVar(value="High")
+        # maps label → CRF value (lower = better quality, larger file)
+        self._quality_map = {
+            "Low":       28,
+            "Medium":    23,
+            "High":      18,
+            "Very High": 14,
+            "Lossless":   0,
+        }
+        for q in self._quality_map:
+            tk.Radiobutton(row2, text=q, variable=self._quality_var, value=q,
+                           font=("Segoe UI", 10), bg=BG, fg=FG,
+                           activebackground=BG, activeforeground=FG,
+                           selectcolor="#444", relief="flat").pack(
+                side="left", padx=(8, 0))
+
         # ── status ─────────────────────────────────────────────────────
         self._status_var = tk.StringVar(value="Ready to record")
         self._status_lbl = label(self._root, "", font=("Segoe UI", 12, "bold"),
@@ -452,10 +474,11 @@ class RecorderWindow:
             fps = self.fps
         self.fps = fps
         self.show_cursor = self._cursor_var.get()
+        crf = self._quality_map.get(self._quality_var.get(), 18)
 
         self._encoder = VideoEncoder(self.output_path,
                                      self.region["width"], self.region["height"],
-                                     self.fps)
+                                     self.fps, crf=crf)
         self._encoder.start(self.ffmpeg)
 
         frame_q: queue.Queue[Frame] = queue.Queue()
