@@ -1,12 +1,13 @@
 @echo off
-REM Run from the project folder on Windows. Output: dist\YTClipper.exe
-python -m venv .venv || goto :err
-call .venv\Scripts\activate.bat
-python -m pip install --upgrade pip
-pip install -r requirements.txt pyinstaller || goto :err
-pyinstaller --onefile --name YTClipper --collect-all yt_dlp --collect-all faster_whisper --add-data "fonts;fonts" cli.py || goto :err
+REM Run from the project folder. Output: dist\YTClipper.exe
+pip install pyinstaller faster-whisper yt-dlp av || goto :err
+pyinstaller --onefile --noconsole --name YTClipper ^
+  --collect-all yt_dlp --collect-all faster_whisper ^
+  --add-data "fonts;fonts" ^
+  gui.py || goto :err
 echo.
-echo Built dist\YTClipper.exe  -  now copy ffmpeg.exe and ffprobe.exe next to it.
+echo Done. dist\YTClipper.exe is ready.
+echo Copy ffmpeg.exe and ffprobe.exe next to it before sharing.
 goto :eof
 :err
 echo Build failed.
