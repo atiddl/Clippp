@@ -118,11 +118,14 @@ class ScreenCapture:
 
     def _loop(self) -> None:
         with mss.mss() as sct:
+            # ensure even dimensions for libx264 compatibility
+            w = self.region["width"]  + (self.region["width"]  % 2)
+            h = self.region["height"] + (self.region["height"] % 2)
             mon = {
                 "left":   self.region["left"],
                 "top":    self.region["top"],
-                "width":  self.region["width"],
-                "height": self.region["height"],
+                "width":  w,
+                "height": h,
             }
             next_tick = time.perf_counter()
             while not self._stop_event.is_set():
@@ -162,10 +165,9 @@ class VideoEncoder:
     def start(self, ffmpeg: Path) -> None:
         self._error = None
         self.output_path.parent.mkdir(parents=True, exist_ok=True)
-        # libx264 requires width and height divisible by 2 — round up if needed
-        w = self.width  + (self.width  % 2)
-        h = self.height + (self.height % 2)
-        # FFmpeg reads raw RGB24 frames from stdin
+        # libx264 requires width and height divisible by 2 — round up on capture
+        self.width  = self.width  + (self.width  % 2)
+        self.height = self.height + (self.height % 2)
         cmd = [
             str(ffmpeg), "-y", "-hide_banner", "-loglevel", "error",
             "-f", "rawvideo", "-vcodec", "rawvideo",
@@ -173,7 +175,6 @@ class VideoEncoder:
             "-pix_fmt", "rgb24",
             "-r", str(self.fps),
             "-i", "pipe:0",
-            "-vf", f"pad={w}:{h}:0:0:black",
             "-vcodec", "libx264", "-preset", "veryfast", "-crf", "18",
             "-pix_fmt", "yuv420p",
             "-movflags", "+faststart",
