@@ -153,12 +153,13 @@ class VideoEncoder:
     """Receives PIL frames from a queue and encodes them to MP4 via FFmpeg."""
 
     def __init__(self, output_path: Path, width: int, height: int,
-                 fps: int, crf: int = 18) -> None:
+                 fps: int, crf: int = 18, preset: str = "fast") -> None:
         self.output_path = output_path
         self.width = width
         self.height = height
         self.fps = fps
         self.crf = crf
+        self.preset = preset
         self._queue: queue.Queue[Frame | None] = queue.Queue(maxsize=512)
         self._thread: threading.Thread | None = None
         self._proc: subprocess.Popen | None = None
@@ -177,8 +178,8 @@ class VideoEncoder:
             "-pix_fmt", "rgb24",
             "-r", str(self.fps),
             "-i", "pipe:0",
-            "-vcodec", "libx264", "-preset", "veryfast", "-crf", str(self.crf),
-            "-pix_fmt", "yuv444p" if self.crf == 0 else "yuv420p",
+            "-vcodec", "libx264", "-preset", self.preset, "-crf", str(self.crf),
+            "-pix_fmt", "yuv420p",
             "-movflags", "+faststart",
             str(self.output_path),
         ]
@@ -410,13 +411,12 @@ class RecorderWindow:
         row2.pack(fill="x", padx=16, pady=(0, 6))
         label(row2, "Quality:").pack(side="left")
         self._quality_var = tk.StringVar(value="High")
-        # maps label → CRF value (lower = better quality, larger file)
+        # (label, crf, preset) — lower crf = better quality, slower preset = better compression
         self._quality_map = {
-            "Low":       28,
-            "Medium":    23,
-            "High":      18,
-            "Very High": 14,
-            "Lossless":   0,
+            "Low":       (28, "veryfast"),
+            "Medium":    (23, "veryfast"),
+            "High":      (18, "fast"),
+            "Very High": (14, "medium"),
         }
         for q in self._quality_map:
             tk.Radiobutton(row2, text=q, variable=self._quality_var, value=q,
@@ -474,11 +474,11 @@ class RecorderWindow:
             fps = self.fps
         self.fps = fps
         self.show_cursor = self._cursor_var.get()
-        crf = self._quality_map.get(self._quality_var.get(), 18)
+        crf, preset = self._quality_map.get(self._quality_var.get(), (18, "fast"))
 
         self._encoder = VideoEncoder(self.output_path,
                                      self.region["width"], self.region["height"],
-                                     self.fps, crf=crf)
+                                     self.fps, crf=crf, preset=preset)
         self._encoder.start(self.ffmpeg)
 
         frame_q: queue.Queue[Frame] = queue.Queue()
