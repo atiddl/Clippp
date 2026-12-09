@@ -1,5 +1,6 @@
 @echo off
 REM Run from the project folder. Output: dist\YTClipper.exe
+pip install pyinstaller faster-whisper yt-dlp av || goto :err
 pyinstaller --onefile --noconsole --name YTClipper ^
   --collect-all yt_dlp --collect-all faster_whisper ^
   --add-data "fonts;fonts" ^
