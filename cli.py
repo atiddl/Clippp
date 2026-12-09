@@ -28,6 +28,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--clip-length", type=int, default=179, help="seconds per clip (default 179)")
     p.add_argument("--layout", choices=["zoom", "fill", "fit"], default="zoom")
     p.add_argument("--headline", default="", help="top text (default: video title)")
+    p.add_argument("--cuts",
+                   help='custom cut ranges, comma-separated: "1:30-4:45,10:00-15:30" '
+                        '(MM:SS, HH:MM:SS or plain seconds). Overrides --clip-length.')
     p.add_argument("--language", choices=["en", "om"], help="default: auto")
     p.add_argument("--no-subs", action="store_true")
     p.add_argument("--skip-start", type=float, default=0)
@@ -66,13 +69,20 @@ def run(args: argparse.Namespace) -> int:
     out_dir = args.output / slugify(title)
     print(f"[2/2] Rendering {args.res} clips -> {out_dir}")
     try:
+        from processor import parse_cuts
+        cuts = parse_cuts(args.cuts) if args.cuts else None
+    except ValueError as exc:
+        print(f"\nError: {exc}", file=sys.stderr)
+        return 1
+    try:
         clips = make_clips(ffmpeg, ffprobe, src, out_dir, clip_length=args.clip_length,
                            min_length=args.min_length, res=args.res, fps=args.fps,
                            blur=args.blur, darken=args.darken, threads=args.threads,
                            preset=args.preset, crf=args.crf,
                            layout=args.layout, sub_language=args.language, headline=args.headline or title,
                            subtitles=not args.no_subs, url=args.url or "",
-                           skip_start=args.skip_start, skip_end=args.skip_end)
+                           skip_start=args.skip_start, skip_end=args.skip_end,
+                           cuts=cuts)
     finally:
         if downloaded and args.delete_source:
             src.unlink(missing_ok=True)

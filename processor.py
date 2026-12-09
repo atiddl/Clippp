@@ -48,6 +48,50 @@ def plan_clips(duration: float, clip_length: int, min_length: float) -> list[tup
     return clips
 
 
+def parse_cuts(text: str) -> list[tuple[float, float]]:
+    """Parse a user-supplied cuts string into [(start_sec, length_sec), ...].
+
+    Accepts comma- or newline-separated ranges.  Each range is  START-END  where
+    START and END can be:
+        • plain seconds          e.g.  90-270
+        • MM:SS                  e.g.  1:30-4:30
+        • HH:MM:SS               e.g.  0:01:30-0:04:30
+
+    Raises ValueError with a human-readable message on bad input.
+    """
+    def to_sec(s: str) -> float:
+        s = s.strip()
+        parts = s.split(":")
+        try:
+            if len(parts) == 1:
+                return float(parts[0])
+            if len(parts) == 2:
+                return int(parts[0]) * 60 + float(parts[1])
+            if len(parts) == 3:
+                return int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+        except ValueError:
+            pass
+        raise ValueError(f"Cannot parse time {s!r}. Use seconds, MM:SS or HH:MM:SS.")
+
+    cuts: list[tuple[float, float]] = []
+    for raw in re.split(r"[,\n]+", text):
+        raw = raw.strip()
+        if not raw:
+            continue
+        m = re.match(r"^([0-9:\.]+)\s*[-–]\s*([0-9:\.]+)$", raw)
+        if not m:
+            raise ValueError(
+                f"Cannot parse cut {raw!r}. Expected format: START-END  e.g. 1:30-4:45")
+        start = to_sec(m.group(1))
+        end = to_sec(m.group(2))
+        if end <= start:
+            raise ValueError(f"Cut {raw!r}: end time must be after start time.")
+        cuts.append((start, end - start))
+    if not cuts:
+        raise ValueError("No cuts found. Enter at least one range, e.g. 1:30-4:45.")
+    return cuts
+
+
 def build_filter_graph(out_w: int, out_h: int, fps: int, blur: float, darken: float,
                        layout: str) -> str:
     """zoom: big square crop on blur. fill: full-screen crop. fit: whole frame on blur."""
@@ -148,7 +192,8 @@ def make_clips(ffmpeg: Path, ffprobe: Path, src: Path, out_dir: Path, *,
                subtitles: bool = True, sub_model: str = "base",
                sub_language: str | None = None, layout: str = "zoom",
                headline: str = "", url: str = "",
-               skip_start: float = 0, skip_end: float = 0, on_stage=None) -> list[Path]:
+               skip_start: float = 0, skip_end: float = 0, on_stage=None,
+               cuts: list[tuple[float, float]] | None = None) -> list[Path]:
     from subtitler import build_ass, load_model, transcribe
 
     # ── language resolution ────────────────────────────────────────────────
@@ -164,15 +209,29 @@ def make_clips(ffmpeg: Path, ffprobe: Path, src: Path, out_dir: Path, *,
     if 179 < clip_length <= 180:
         clip_length = 179                              # stay safely inside the Shorts limit
     duration = probe_duration(ffprobe, src)
-    if on_stage:
-        on_stage("Checking for intro/outro...", 0)
-    first, last = sponsorblock_trim(url, duration)
-    first, last = max(first, skip_start), min(last, duration - skip_end)
-    log(f"Using {first:.0f}s to {last:.0f}s of {duration:.0f}s (intro/outro removed).")
-    total = last - first
-    plan = plan_clips(total, clip_length, min_length if total > min_length else 0)
+    if cuts:
+        # User-defined cuts: validate against actual duration, then use directly.
+        # SponsorBlock / skip_start / skip_end are ignored when cuts are explicit.
+        bad = [(s, l) for s, l in cuts if s + l > duration + 1]
+        if bad:
+            raise ProcessingError(
+                f"Cut starting at {bad[0][0]:.0f}s extends past the video length "
+                f"({duration:.0f}s). Check your cut times.")
+        # Clamp any tiny overrun at the very end
+        plan = [(s, min(l, duration - s)) for s, l in cuts]
+        log(f"Using {len(plan)} custom cut(s).")
+    else:
+        if on_stage:
+            on_stage("Checking for intro/outro...", 0)
+        first, last = sponsorblock_trim(url, duration)
+        first, last = max(first, skip_start), min(last, duration - skip_end)
+        log(f"Using {first:.0f}s to {last:.0f}s of {duration:.0f}s (intro/outro removed).")
+        total = last - first
+        plan = plan_clips(total, clip_length, min_length if total > min_length else 0)
+        # plan offsets are relative to `first`; convert to absolute source positions
+        plan = [(first + offset, length) for offset, length in plan]
     if not plan:
-        raise ProcessingError("Nothing left to clip. Check the skip values.")
+        raise ProcessingError("Nothing left to clip. Check your skip/cut values.")
     out_dir.mkdir(parents=True, exist_ok=True)
     try:
         model = load_model(sub_model, threads, on_stage) if subtitles else None
@@ -184,10 +243,10 @@ def make_clips(ffmpeg: Path, ffprobe: Path, src: Path, out_dir: Path, *,
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         shutil.copytree(resource_path("fonts"), tmp / "fonts")
-        for i, (offset, length) in enumerate(plan, 1):
+        for i, (start, length) in enumerate(plan, 1):
             if should_stop and should_stop():
                 raise Cancelled("Stopped by user.")
-            start, words = first + offset, []
+            words = []
             def step(name, frac, base, span, i=i):
                 if on_stage:
                     on_stage(f"Clip {i}/{len(plan)}: {name} {frac * 100:.0f}%",

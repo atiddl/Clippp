@@ -101,8 +101,28 @@ class App:
             ttk.Label(look, text=label).pack(side=LEFT)
             ttk.Entry(look, textvariable=var, width=4).pack(side=LEFT, padx=4)
 
+        # ── Custom cuts ──────────────────────────────────────────────────
+        import tkinter as _tk2
+        self.use_cuts_var = _tk2.BooleanVar(value=False)
+        cutsrow = ttk.Frame(outer)
+        cutsrow.pack(fill=X, pady=(0, 2))
+        ttk.Checkbutton(cutsrow, text="Custom cuts (overrides seconds-per-clip)",
+                        variable=self.use_cuts_var,
+                        command=self._on_cuts_toggle).pack(side=LEFT)
+
+        self.cuts_frame = ttk.Frame(outer)
+        # starts hidden; _on_cuts_toggle shows/hides it
+        ttk.Label(self.cuts_frame,
+                  text='One cut per line or comma-separated:  START-END  '
+                       '(MM:SS, HH:MM:SS, or plain seconds)\n'
+                       'Example:  0:30-4:45, 10:00-15:30',
+                  font=("Segoe UI", 8), foreground="#555").pack(anchor="w")
+        self.cuts_text = Text(self.cuts_frame, height=4, wrap="word",
+                              font=("Consolas", 9))
+        self.cuts_text.pack(fill=X)
         self.status_var = StringVar(value="Ready.")
-        ttk.Label(outer, textvariable=self.status_var, font=("Segoe UI", 10)).pack(anchor="w")
+        self.status_lbl = ttk.Label(outer, textvariable=self.status_var, font=("Segoe UI", 10))
+        self.status_lbl.pack(anchor="w")
 
         self.bar = ttk.Progressbar(outer, mode="determinate", maximum=100)
         self.bar.pack(fill=X, pady=(8, 8))
@@ -153,6 +173,12 @@ class App:
         state = "readonly" if self.sub_var.get() else "disabled"
         self.sub_model_cb.configure(state=state)
 
+    def _on_cuts_toggle(self) -> None:
+        if self.use_cuts_var.get():
+            self.cuts_frame.pack(fill=X, pady=(0, 4), before=self.status_lbl)
+        else:
+            self.cuts_frame.pack_forget()
+
     def use_local_file(self) -> None:
         path = filedialog.askopenfilename(
             title="Choose a video", filetypes=[("Videos", "*.mp4 *.mkv *.webm *.mov *.avi"), ("All files", "*.*")])
@@ -193,6 +219,19 @@ class App:
         except ValueError:
             self.status_var.set("Skip values must be numbers.")
             return
+        # parse custom cuts (if enabled)
+        self._cuts = None
+        if self.use_cuts_var.get():
+            raw = self.cuts_text.get("1.0", END).strip()
+            if not raw:
+                self.status_var.set("Enter at least one cut range, e.g.  1:30-4:45")
+                return
+            try:
+                from processor import parse_cuts
+                self._cuts = parse_cuts(raw)
+            except ValueError as exc:
+                self.status_var.set(str(exc))
+                return
         self.stop_flag = False
         self.bar["value"] = 0
         self.start_btn.configure(state="disabled")
@@ -204,7 +243,8 @@ class App:
             target=self._work, args=(target, clip_len, self.res_var.get(),
                                       Path(self.out_var.get()),
                                       self.sub_var.get(),
-                                      self.sub_model_var.get()), daemon=True)
+                                      self.sub_model_var.get(),
+                                      self._cuts), daemon=True)
         self.worker.start()
 
     def commentary(self) -> None:
@@ -232,7 +272,8 @@ class App:
         self.status_var.set("Stopping (this can take a few seconds)...")
 
     def _work(self, target: str, clip_len: int, res: str, out_base: Path,
-              do_subtitles: bool = False, sub_model: str = "tiny") -> None:
+              do_subtitles: bool = False, sub_model: str = "tiny",
+              cuts=None) -> None:
         def send(*msg):
             self.q.put(msg)
         try:
@@ -276,6 +317,7 @@ class App:
                                subtitles=do_subtitles,
                                sub_model=sub_model,
                                url="" if is_file else target,
+                               cuts=cuts,
                                **{**self.look, "headline": self.look["headline"] or title})
 
             if not is_file:
