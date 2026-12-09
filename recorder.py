@@ -34,6 +34,33 @@ import mss
 import mss.tools
 from PIL import Image, ImageDraw
 
+# ── DPI awareness (must run BEFORE any Tk window is created) ────────────────
+
+def enable_dpi_awareness() -> None:
+    """Make this process DPI-aware so the screen is captured pixel-for-pixel.
+
+    On a scaled display (125 %, 150 % ...) Windows gives a DPI-*unaware* process
+    a bitmap-stretched, blurry copy of the screen, and Tk's region coordinates
+    stop matching the real pixels. That alone makes text look soft no matter
+    which encoder settings are used.
+
+    If the host app creates its Tk root before importing this module, call
+    enable_dpi_awareness() at the very top of that app's entry script instead.
+    """
+    if not hasattr(ctypes, "windll"):
+        return
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)      # per-monitor aware
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
+enable_dpi_awareness()
+
+
 # ── cursor capture via ctypes (mirrors GetCursorInfo + DrawIconEx) ──────────
 
 class _POINT(ctypes.Structure):
@@ -59,29 +86,33 @@ def _get_cursor_pos() -> tuple[int, int] | None:
     return None
 
 
-def _draw_cursor(img: Image.Image, region_left: int, region_top: int) -> Image.Image:
-    """Draw a simple arrow cursor onto the PIL image at the current cursor position."""
+def _draw_cursor(data: bytes, width: int, height: int,
+                 region_left: int, region_top: int) -> bytes:
+    """Draw a simple arrow cursor onto a BGRA frame; returns BGRA bytes.
+
+    Frames stay as raw BGRA bytes (no PIL round-trip) unless the cursor is
+    actually inside the region, which keeps the capture loop fast.
+    """
     pos = _get_cursor_pos()
     if pos is None:
-        return img
+        return data
     cx = pos[0] - region_left
     cy = pos[1] - region_top
-    if cx < 0 or cy < 0 or cx >= img.width or cy >= img.height:
-        return img
-    # Draw a small white arrow with black outline (simple, no Win32 icon needed)
-    img = img.copy()
+    if cx < 0 or cy < 0 or cx >= width or cy >= height:
+        return data
+    img = Image.frombuffer("RGBA", (width, height), data, "raw", "BGRA", 0, 1)
     d = ImageDraw.Draw(img)
     arrow = [(cx, cy), (cx, cy + 16), (cx + 5, cy + 11), (cx + 10, cy + 20),
              (cx + 12, cy + 19), (cx + 7, cy + 10), (cx + 13, cy + 10)]
-    d.polygon(arrow, fill=(255, 255, 255, 220), outline=(0, 0, 0, 255))
-    return img
+    d.polygon(arrow, fill=(255, 255, 255, 255), outline=(0, 0, 0, 255))
+    return img.tobytes("raw", "BGRA")
 
 
 # ── frame data ───────────────────────────────────────────────────────────────
 
 @dataclass
 class Frame:
-    image: Image.Image
+    data: bytes               # raw BGRA pixels, width * height * 4 bytes
     timestamp: float          # seconds since recording started
 
 
@@ -134,14 +165,17 @@ class ScreenCapture:
                     time.sleep(max(0, next_tick - now - 0.001))
                     continue
                 next_tick += self.interval
+                if next_tick < now - self.interval:   # fell behind: resync, don't burst
+                    next_tick = now + self.interval
                 try:
                     raw = sct.grab(mon)
-                    img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+                    data = raw.bgra               # independent bytes copy, BGRA
                     if self.show_cursor:
-                        img = _draw_cursor(img, self.region["left"], self.region["top"])
+                        data = _draw_cursor(data, w, h,
+                                            self.region["left"], self.region["top"])
                     ts = time.perf_counter() - self._start_time
                     self.frame_count += 1
-                    self.on_frame(Frame(img, ts))
+                    self.on_frame(Frame(data, ts))
                 except Exception as exc:
                     self.on_error(exc)
                     break
@@ -150,17 +184,29 @@ class ScreenCapture:
 # ── encoder (consumer thread → MP4 via FFmpeg) ───────────────────────────────
 
 class VideoEncoder:
-    """Receives PIL frames from a queue and encodes them to MP4 via FFmpeg."""
+    """Receives BGRA frames from a queue and encodes them to MP4 via FFmpeg.
+
+    Quality notes:
+      * CRF is the real quality knob (lower = sharper). The preset only trades
+        CPU for file size, so presets stay fast to avoid dropped frames.
+      * yuv420p throws away 3/4 of the colour detail, which is what makes
+        coloured / anti-aliased text look smeared. yuv444p keeps it all.
+      * The RGB -> YUV conversion uses the BT.709 matrix with a sharp
+        (lanczos, full-chroma) scaler and tags the file as BT.709, so colours
+        and edges survive and players decode them correctly.
+    """
 
     def __init__(self, output_path: Path, width: int, height: int,
-                 fps: int, crf: int = 18, preset: str = "fast") -> None:
+                 fps: int, crf: int = 18, preset: str = "veryfast",
+                 pix_fmt: str = "yuv420p") -> None:
         self.output_path = output_path
         self.width = width
         self.height = height
         self.fps = fps
         self.crf = crf
         self.preset = preset
-        self._queue: queue.Queue[Frame | None] = queue.Queue(maxsize=512)
+        self.pix_fmt = pix_fmt
+        self._queue: queue.Queue[Frame | None] = queue.Queue(maxsize=64)
         self._thread: threading.Thread | None = None
         self._proc: subprocess.Popen | None = None
         self._error: Exception | None = None
@@ -171,15 +217,24 @@ class VideoEncoder:
         # libx264 requires width and height divisible by 2 — round up on capture
         self.width  = self.width  + (self.width  % 2)
         self.height = self.height + (self.height % 2)
+        # cap the frame buffer at ~512 MB (raw 1080p BGRA frame is ~8 MB)
+        frame_bytes = self.width * self.height * 4
+        self._queue = queue.Queue(
+            maxsize=max(16, min(256, (512 * 1024 * 1024) // frame_bytes)))
+        vf = ("scale=out_color_matrix=bt709:out_range=tv:"
+              "flags=lanczos+accurate_rnd+full_chroma_int,"
+              f"format={self.pix_fmt}")
         cmd = [
             str(ffmpeg), "-y", "-hide_banner", "-loglevel", "error",
             "-f", "rawvideo", "-vcodec", "rawvideo",
             "-s", f"{self.width}x{self.height}",
-            "-pix_fmt", "rgb24",
+            "-pix_fmt", "bgra",
             "-r", str(self.fps),
             "-i", "pipe:0",
+            "-vf", vf,
             "-vcodec", "libx264", "-preset", self.preset, "-crf", str(self.crf),
-            "-pix_fmt", "yuv420p",
+            "-colorspace", "bt709", "-color_primaries", "bt709",
+            "-color_trc", "bt709",
             "-movflags", "+faststart",
             str(self.output_path),
         ]
@@ -193,12 +248,25 @@ class VideoEncoder:
         self._thread.start()
 
     def _consume(self) -> None:
+        # Frames are placed by timestamp, so the video keeps real-time speed
+        # even if the machine can't hit the target FPS: gaps are filled by
+        # holding the previous frame instead of the clip playing too fast.
+        written = 0
+        last: bytes | None = None
         try:
             while True:
                 item = self._queue.get()
                 if item is None:          # sentinel
                     break
-                self._proc.stdin.write(item.image.tobytes())
+                target = int(round(item.timestamp * self.fps))
+                if target < written:      # this time slot is already filled
+                    continue
+                if last is not None:
+                    for _ in range(target - written):
+                        self._proc.stdin.write(last)
+                self._proc.stdin.write(item.data)
+                written = target + 1
+                last = item.data
         except Exception as exc:
             self._error = exc
         finally:
@@ -411,12 +479,21 @@ class RecorderWindow:
         row2.pack(fill="x", padx=16, pady=(0, 6))
         label(row2, "Quality:").pack(side="left")
         self._quality_var = tk.StringVar(value="High")
-        # (label, crf, preset) — lower crf = better quality, slower preset = better compression
+        # (label -> crf, preset, pix_fmt). Lower crf = sharper. Preset only
+        # affects CPU/file size, so all stay fast to avoid dropped frames.
+        # Very High uses 4:4:4 chroma = sharpest text (see VideoEncoder notes).
         self._quality_map = {
-            "Low":       (28, "veryfast"),
-            "Medium":    (23, "veryfast"),
-            "High":      (18, "fast"),
-            "Very High": (14, "medium"),
+            "Low":       (30, "veryfast", "yuv420p"),
+            "Medium":    (24, "veryfast", "yuv420p"),
+            "High":      (17, "veryfast", "yuv420p"),
+            "Very High": (10, "veryfast", "yuv444p"),
+        }
+        self._quality_hints = {
+            "Low":       "Smallest file. Small text gets soft.",
+            "Medium":    "Balanced. Normal text readable, fine text soft.",
+            "High":      "Sharp text, plays everywhere (phones, browsers).",
+            "Very High": "Sharpest text (4:4:4), big files. Open with VLC/mpv; "
+                         "some phone / Windows players can't play it.",
         }
         for q in self._quality_map:
             tk.Radiobutton(row2, text=q, variable=self._quality_var, value=q,
@@ -424,6 +501,14 @@ class RecorderWindow:
                            activebackground=BG, activeforeground=FG,
                            selectcolor="#444", relief="flat").pack(
                 side="left", padx=(8, 0))
+
+        self._q_hint = tk.StringVar(value=self._quality_hints["High"])
+        label(self._root, "", font=FONT_SML, fg=FG_DIM,
+              textvariable=self._q_hint, wraplength=380, justify="left").pack(
+            anchor="w", padx=16, pady=(0, 6))
+        self._quality_var.trace_add(
+            "write", lambda *_: self._q_hint.set(
+                self._quality_hints.get(self._quality_var.get(), "")))
 
         # ── status ─────────────────────────────────────────────────────
         self._status_var = tk.StringVar(value="Ready to record")
@@ -474,11 +559,13 @@ class RecorderWindow:
             fps = self.fps
         self.fps = fps
         self.show_cursor = self._cursor_var.get()
-        crf, preset = self._quality_map.get(self._quality_var.get(), (18, "fast"))
+        crf, preset, pix_fmt = self._quality_map.get(
+            self._quality_var.get(), (17, "veryfast", "yuv420p"))
 
         self._encoder = VideoEncoder(self.output_path,
                                      self.region["width"], self.region["height"],
-                                     self.fps, crf=crf, preset=preset)
+                                     self.fps, crf=crf, preset=preset,
+                                     pix_fmt=pix_fmt)
         self._encoder.start(self.ffmpeg)
 
         frame_q: queue.Queue[Frame] = queue.Queue()
