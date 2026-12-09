@@ -101,41 +101,44 @@ class App:
             ttk.Label(look, text=label).pack(side=LEFT)
             ttk.Entry(look, textvariable=var, width=4).pack(side=LEFT, padx=4)
 
-        # ── Custom cuts ──────────────────────────────────────────────────
+        # ── Custom cuts & per-clip titles ───────────────────────────────
+        # A single wrapper frame holds both expandable sections in the
+        # correct order so pack(before=) is never needed.
         import tkinter as _tk2
+        self.expandable = ttk.Frame(outer)
+        self.expandable.pack(fill=X)
+
         self.use_cuts_var = _tk2.BooleanVar(value=False)
-        cutsrow = ttk.Frame(outer)
+        cutsrow = ttk.Frame(self.expandable)
         cutsrow.pack(fill=X, pady=(0, 2))
         ttk.Checkbutton(cutsrow, text="Custom cuts (overrides seconds-per-clip)",
                         variable=self.use_cuts_var,
                         command=self._on_cuts_toggle).pack(side=LEFT)
 
-        self.cuts_frame = ttk.Frame(outer)
+        self.cuts_frame = ttk.Frame(self.expandable)
         # starts hidden; _on_cuts_toggle shows/hides it
         ttk.Label(self.cuts_frame,
                   text='One cut per line or comma-separated:  START-END  '
                        '(MM:SS, HH:MM:SS, or plain seconds)\n'
                        'Example:  0:30-4:45, 10:00-15:30',
                   font=("Segoe UI", 8), foreground="#555").pack(anchor="w")
-        self.cuts_text = Text(self.cuts_frame, height=4, wrap="word",
+        self.cuts_text = Text(self.cuts_frame, height=3, wrap="word",
                               font=("Consolas", 9))
         self.cuts_text.pack(fill=X)
 
-        # ── Per-clip titles ──────────────────────────────────────────────
-        import tkinter as _tk3
-        self.use_titles_var = _tk3.BooleanVar(value=False)
-        titlesrow = ttk.Frame(outer)
+        self.use_titles_var = _tk2.BooleanVar(value=False)
+        titlesrow = ttk.Frame(self.expandable)
         titlesrow.pack(fill=X, pady=(0, 2))
         ttk.Checkbutton(titlesrow, text="Custom title per clip (leave blank to use video title)",
                         variable=self.use_titles_var,
                         command=self._on_titles_toggle).pack(side=LEFT)
 
-        self.titles_frame = ttk.Frame(outer)
+        self.titles_frame = ttk.Frame(self.expandable)
         ttk.Label(self.titles_frame,
                   text="One title per line. Line 1 = clip 1, line 2 = clip 2, etc.\n"
                        "Leave a line blank to use the video title for that clip.",
                   font=("Segoe UI", 8), foreground="#555").pack(anchor="w")
-        self.titles_text = Text(self.titles_frame, height=4, wrap="word",
+        self.titles_text = Text(self.titles_frame, height=3, wrap="word",
                                 font=("Consolas", 9))
         self.titles_text.pack(fill=X)
         self.status_var = StringVar(value="Ready.")
@@ -193,21 +196,22 @@ class App:
 
     def _on_cuts_toggle(self) -> None:
         if self.use_cuts_var.get():
-            self.cuts_frame.pack(fill=X, pady=(0, 4), before=self.status_lbl)
-            self.root.geometry("700x640")
+            self.cuts_frame.pack(fill=X, pady=(0, 4))
         else:
             self.cuts_frame.pack_forget()
-            h = 640 if self.use_titles_var.get() else 480
-            self.root.geometry(f"700x{h}")
+        self._resize()
 
     def _on_titles_toggle(self) -> None:
         if self.use_titles_var.get():
-            self.titles_frame.pack(fill=X, pady=(0, 4), before=self.status_lbl)
-            self.root.geometry("700x640")
+            self.titles_frame.pack(fill=X, pady=(0, 4))
         else:
             self.titles_frame.pack_forget()
-            h = 640 if self.use_cuts_var.get() else 480
-            self.root.geometry(f"700x{h}")
+        self._resize()
+
+    def _resize(self) -> None:
+        extra = (160 if self.use_cuts_var.get() else 0) + \
+                (160 if self.use_titles_var.get() else 0)
+        self.root.geometry(f"700x{480 + extra}")
 
     def use_local_file(self) -> None:
         path = filedialog.askopenfilename(
