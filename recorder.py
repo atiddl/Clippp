@@ -161,6 +161,7 @@ class VideoEncoder:
 
     def start(self, ffmpeg: Path) -> None:
         self._error = None
+        self.output_path.parent.mkdir(parents=True, exist_ok=True)
         # FFmpeg reads raw RGB24 frames from stdin
         cmd = [
             str(ffmpeg), "-y", "-hide_banner", "-loglevel", "error",
@@ -174,9 +175,12 @@ class VideoEncoder:
             "-movflags", "+faststart",
             str(self.output_path),
         ]
+        self._stderr_buf: list[str] = []
+        import tempfile as _tf
+        self._errfile = open(_tf.mktemp(suffix=".txt"), "w")
         self._proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
                                       stdout=subprocess.DEVNULL,
-                                      stderr=subprocess.DEVNULL)
+                                      stderr=self._errfile)
         self._thread = threading.Thread(target=self._consume, daemon=True)
         self._thread.start()
 
@@ -206,8 +210,23 @@ class VideoEncoder:
         self._queue.put(None)             # sentinel to end consumer
         if self._thread:
             self._thread.join(timeout=30)
+        try:
+            self._errfile.flush()
+            self._errfile.close()
+            errpath = self._errfile.name
+            with open(errpath) as f:
+                ffmpeg_err = f.read().strip()
+            if ffmpeg_err:
+                raise RuntimeError(f"FFmpeg error: {ffmpeg_err[:300]}")
+        except RuntimeError:
+            raise
+        except Exception:
+            pass
         if self._error:
             raise self._error
+        if not self.output_path.exists() or self.output_path.stat().st_size < 1024:
+            raise RuntimeError(
+                f"Output file not created or empty: {self.output_path}")
         return self.output_path
 
 
@@ -476,11 +495,16 @@ class RecorderWindow:
 
     def _finish(self, path: Path) -> None:
         self._status_var.set(f"Saved: {path.name}")
-        self._root.after(1200, self._root.destroy)
+        self._root.update()
         self.on_done(path)
+        self._root.after(1500, self._root.destroy)
 
     def _fail(self, msg: str) -> None:
-        self._status_var.set(f"Error: {msg[:60]}")
+        self._status_var.set(f"❌ {msg[:80]}")
+        self._rec_btn.configure(state="normal", bg="#c0392b")
+        self._stop_btn.configure(state="disabled", bg="#1a5c3a")
+        # print full error to console for debugging
+        print(f"[Recorder error] {msg}")
 
     def _cancel(self) -> None:
         if self._recording:
