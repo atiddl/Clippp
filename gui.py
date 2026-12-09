@@ -84,7 +84,7 @@ class App:
         ttk.Label(subrow, text="Language:").pack(side=LEFT)
         self.lang_var = StringVar(value="auto")
         ttk.Combobox(subrow, textvariable=self.lang_var,
-                     values=("auto", "english", "amharic", "oromo", "arabic",
+                     values=("auto", "english", "oromo", "arabic",
                              "french", "spanish", "portuguese", "swahili", "somali"),
                      state="readonly", width=10).pack(side=LEFT, padx=4)
 
@@ -182,7 +182,7 @@ class App:
             self.status_var.set("Seconds per clip must be a number.")
             return
         try:
-            self.look = dict(sub_language={"english": "en", "amharic": "am",
+            self.look = dict(sub_language={"english": "en",
                                            "oromo": "om", "arabic": "ar",
                                            "french": "fr", "spanish": "es",
                                            "portuguese": "pt", "swahili": "sw",
@@ -279,11 +279,7 @@ class App:
                                **{**self.look, "headline": self.look["headline"] or title})
 
             if not is_file:
-                src.unlink(missing_ok=True)
-                try:
-                    tmp.rmdir()
-                except OSError:
-                    pass
+                send("log", f"Source kept for re-use: {src}")
             (out_dir / "commentary").mkdir(exist_ok=True)
             send("log", "To add your voice: record while watching, save as commentary/clip_001.m4a, "
                         "then press 'Add my commentary'.")

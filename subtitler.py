@@ -98,7 +98,8 @@ def _clean(text: str) -> str:
 
 
 def _font(text: str) -> str:
-    """Montserrat has no Amharic letters, so switch font for Ethiopic script."""
+    """Montserrat has no Ethiopic letters, so switch font for Ge'ez script
+    (video titles/headlines may contain it even though we don't transcribe it)."""
     return re.sub(r"([\u1200-\u139f\u2d80-\u2ddf]+)",
                   lambda m: f"{{\\fn{ETH_FONT}}}{m[1]}{{\\fn{FONT}}}", text)
 

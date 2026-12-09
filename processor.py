@@ -152,20 +152,13 @@ def make_clips(ffmpeg: Path, ffprobe: Path, src: Path, out_dir: Path, *,
     from subtitler import build_ass, load_model, transcribe
 
     # ── language resolution ────────────────────────────────────────────────
-    # Standard Whisper (tiny/base/small/medium) natively supports Amharic ("am").
-    # No special model needed — the AFRICAN_MODEL was a 3 GB private HF download
-    # that requires auth and hangs without it, so we never use it.
-    # Oromo ("om") is not in standard Whisper; fall back to Somali ("so") which
+    # Standard Whisper (tiny/base/small/medium) covers all supported languages.
+    # Oromo ("om") is not in Whisper's list; fall back to Somali ("so") which
     # shares significant vocabulary and gives usable results.
-    LANG_MAP = {"am": "am", "om": "so"}
+    LANG_MAP = {"om": "so"}
     if sub_language in LANG_MAP:
         sub_language = LANG_MAP[sub_language]
         log(f"Language set to: {sub_language}")
-
-    # Auto-detect Amharic from headline if user left language on auto
-    if not sub_language and re.search(r"[\u1200-\u139f]", headline):
-        sub_language = "am"
-        log("Amharic script detected in headline — using Amharic transcription.")
 
     out_w, out_h = RESOLUTIONS[res]
     if 179 < clip_length <= 180:

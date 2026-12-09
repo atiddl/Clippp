@@ -13,7 +13,7 @@ from processor import ProcessingError, make_clips
 
 
 def slugify(text: str) -> str:
-    return re.sub(r"[^A-Za-z0-9]+", "_", text).strip("_")[:60] or "video"
+    return re.sub(r"[^\w]+", "_", text).strip("_")[:60] or "video"
 
 
 def parse_args() -> argparse.Namespace:
@@ -23,21 +23,28 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--file", type=Path, help="use a local video instead of downloading")
     p.add_argument("-o", "--output", type=Path, default=app_dir() / "output",
                    help="output folder (default: ./output next to the .exe)")
-    p.add_argument("--res", choices=["720p", "1080p"], default="720p",
+    p.add_argument("--res", choices=["720p", "1080p"], default="1080p",
                    help="output size: 720p=720x1280 (default, light) or 1080p=1080x1920")
-    p.add_argument("--clip-length", type=int, default=180, help="seconds per clip (default 180)")
+    p.add_argument("--clip-length", type=int, default=179, help="seconds per clip (default 179)")
+    p.add_argument("--layout", choices=["zoom", "fill", "fit"], default="zoom")
+    p.add_argument("--headline", default="", help="top text (default: video title)")
+    p.add_argument("--language", choices=["en", "om"], help="default: auto")
+    p.add_argument("--no-subs", action="store_true")
+    p.add_argument("--skip-start", type=float, default=0)
+    p.add_argument("--skip-end", type=float, default=0)
     p.add_argument("--min-length", type=float, default=0,
                    help="skip a final clip shorter than this many seconds (default 0 = keep)")
     p.add_argument("--threads", type=int, default=2, help="CPU threads for FFmpeg (default 2)")
     p.add_argument("--preset", default="veryfast",
                    choices=["ultrafast", "superfast", "veryfast", "faster", "fast", "medium"],
                    help="x264 speed preset (default veryfast; superfast is lighter)")
-    p.add_argument("--crf", type=int, default=23, help="quality, lower = better (default 23)")
+    p.add_argument("--crf", type=int, default=21, help="quality, lower = better (default 23)")
     p.add_argument("--fps", type=int, default=30, help="output fps, 0 = source fps")
     p.add_argument("--blur", type=float, default=40, help="background blur strength (default 40)")
     p.add_argument("--darken", type=float, default=0.15, help="background darkening 0-1")
-    p.add_argument("--keep-source", action="store_true",
-                   help="keep the downloaded full video (default: delete it afterwards)")
+    p.add_argument("--delete-source", action="store_true",
+                   help="delete the cached downloaded video afterwards (default: keep it "
+                        "so the same video is never downloaded twice)")
     return p.parse_args()
 
 
@@ -62,15 +69,16 @@ def run(args: argparse.Namespace) -> int:
         clips = make_clips(ffmpeg, ffprobe, src, out_dir, clip_length=args.clip_length,
                            min_length=args.min_length, res=args.res, fps=args.fps,
                            blur=args.blur, darken=args.darken, threads=args.threads,
-                           preset=args.preset, crf=args.crf)
+                           preset=args.preset, crf=args.crf,
+                           layout=args.layout, sub_language=args.language, headline=args.headline or title,
+                           subtitles=not args.no_subs, url=args.url or "",
+                           skip_start=args.skip_start, skip_end=args.skip_end)
     finally:
-        if downloaded and not args.keep_source:
+        if downloaded and args.delete_source:
             src.unlink(missing_ok=True)
-            try:
-                tmp.rmdir()
-            except OSError:
-                pass
             print("Removed temporary source file.")
+        elif downloaded:
+            print(f"Source kept for re-use: {src}")
     print(f"Done: {len(clips)} clip(s) saved in {out_dir}")
     return 0
 
