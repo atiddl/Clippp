@@ -1,0 +1,477 @@
+"""recorder.py - Screen recorder window for YTClipper.
+
+Captures a user-selected region of the screen to an MP4 file, then hands
+the file straight to the YTClipper pipeline.
+
+Architecture (mirrors ScreenToGif's approach, translated to Python):
+  - A transparent Tkinter overlay lets the user drag a capture region.
+  - A Timer-equivalent (threading.Event loop) ticks at `interval` ms.
+  - Each tick grabs the region with mss (GDI-equivalent, same as BitBlt).
+  - Frames go into a queue.Queue (BlockingCollection equivalent).
+  - A consumer thread encodes frames into MP4 via av (PyAV).
+  - Optional cursor overlay drawn with ctypes (mirrors DrawIconEx).
+
+Settings exposed (mirrors ScreenToGif's settings panel):
+  - FPS (frames per second, converted to interval ms)
+  - Region: full screen, or drag-to-select
+  - Show cursor: yes / no
+  - Output path
+"""
+from __future__ import annotations
+
+import ctypes
+import ctypes.wintypes
+import queue
+import subprocess
+import tempfile
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable
+
+import mss
+import mss.tools
+from PIL import Image, ImageDraw
+
+# ── cursor capture via ctypes (mirrors GetCursorInfo + DrawIconEx) ──────────
+
+class _POINT(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+class _CURSORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", ctypes.c_uint),
+        ("flags",  ctypes.c_uint),
+        ("hCursor", ctypes.c_void_p),
+        ("ptScreenPos", _POINT),
+    ]
+
+_CURSOR_SHOWING = 0x00000001
+
+def _get_cursor_pos() -> tuple[int, int] | None:
+    """Return (x, y) screen position of the cursor if visible, else None."""
+    ci = _CURSORINFO()
+    ci.cbSize = ctypes.sizeof(_CURSORINFO)
+    if ctypes.windll.user32.GetCursorInfo(ctypes.byref(ci)):
+        if ci.flags & _CURSOR_SHOWING:
+            return ci.ptScreenPos.x, ci.ptScreenPos.y
+    return None
+
+
+def _draw_cursor(img: Image.Image, region_left: int, region_top: int) -> Image.Image:
+    """Draw a simple arrow cursor onto the PIL image at the current cursor position."""
+    pos = _get_cursor_pos()
+    if pos is None:
+        return img
+    cx = pos[0] - region_left
+    cy = pos[1] - region_top
+    if cx < 0 or cy < 0 or cx >= img.width or cy >= img.height:
+        return img
+    # Draw a small white arrow with black outline (simple, no Win32 icon needed)
+    img = img.copy()
+    d = ImageDraw.Draw(img)
+    arrow = [(cx, cy), (cx, cy + 16), (cx + 5, cy + 11), (cx + 10, cy + 20),
+             (cx + 12, cy + 19), (cx + 7, cy + 10), (cx + 13, cy + 10)]
+    d.polygon(arrow, fill=(255, 255, 255, 220), outline=(0, 0, 0, 255))
+    return img
+
+
+# ── frame data ───────────────────────────────────────────────────────────────
+
+@dataclass
+class Frame:
+    image: Image.Image
+    timestamp: float          # seconds since recording started
+
+
+# ── capture engine (mirrors BaseCapture + ImageCapture) ──────────────────────
+
+class ScreenCapture:
+    """Grabs frames from a screen region at a fixed interval."""
+
+    def __init__(self, region: dict, fps: int, show_cursor: bool,
+                 on_frame: Callable[[Frame], None],
+                 on_error: Callable[[Exception], None]) -> None:
+        self.region = region          # {"left": x, "top": y, "width": w, "height": h}
+        self.fps = fps
+        self.interval = 1.0 / fps
+        self.show_cursor = show_cursor
+        self.on_frame = on_frame
+        self.on_error = on_error
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.frame_count = 0
+        self._start_time = 0.0
+
+    def start(self) -> None:
+        self._stop_event.clear()
+        self.frame_count = 0
+        self._start_time = time.perf_counter()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread:
+            self._thread.join(timeout=3)
+
+    def _loop(self) -> None:
+        with mss.mss() as sct:
+            mon = {
+                "left":   self.region["left"],
+                "top":    self.region["top"],
+                "width":  self.region["width"],
+                "height": self.region["height"],
+            }
+            next_tick = time.perf_counter()
+            while not self._stop_event.is_set():
+                now = time.perf_counter()
+                if now < next_tick:
+                    time.sleep(max(0, next_tick - now - 0.001))
+                    continue
+                next_tick += self.interval
+                try:
+                    raw = sct.grab(mon)
+                    img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+                    if self.show_cursor:
+                        img = _draw_cursor(img, self.region["left"], self.region["top"])
+                    ts = time.perf_counter() - self._start_time
+                    self.frame_count += 1
+                    self.on_frame(Frame(img, ts))
+                except Exception as exc:
+                    self.on_error(exc)
+                    break
+
+
+# ── encoder (consumer thread → MP4 via FFmpeg) ───────────────────────────────
+
+class VideoEncoder:
+    """Receives PIL frames from a queue and encodes them to MP4 via FFmpeg."""
+
+    def __init__(self, output_path: Path, width: int, height: int, fps: int) -> None:
+        self.output_path = output_path
+        self.width = width
+        self.height = height
+        self.fps = fps
+        self._queue: queue.Queue[Frame | None] = queue.Queue(maxsize=512)
+        self._thread: threading.Thread | None = None
+        self._proc: subprocess.Popen | None = None
+        self._error: Exception | None = None
+
+    def start(self, ffmpeg: Path) -> None:
+        self._error = None
+        # FFmpeg reads raw RGB24 frames from stdin
+        cmd = [
+            str(ffmpeg), "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "rawvideo", "-vcodec", "rawvideo",
+            "-s", f"{self.width}x{self.height}",
+            "-pix_fmt", "rgb24",
+            "-r", str(self.fps),
+            "-i", "pipe:0",
+            "-vcodec", "libx264", "-preset", "veryfast", "-crf", "18",
+            "-pix_fmt", "yuv420p",
+            "-movflags", "+faststart",
+            str(self.output_path),
+        ]
+        self._proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
+                                      stdout=subprocess.DEVNULL,
+                                      stderr=subprocess.DEVNULL)
+        self._thread = threading.Thread(target=self._consume, daemon=True)
+        self._thread.start()
+
+    def _consume(self) -> None:
+        try:
+            while True:
+                item = self._queue.get()
+                if item is None:          # sentinel
+                    break
+                self._proc.stdin.write(item.image.tobytes())
+        except Exception as exc:
+            self._error = exc
+        finally:
+            try:
+                self._proc.stdin.close()
+            except Exception:
+                pass
+            self._proc.wait()
+
+    def add_frame(self, frame: Frame) -> None:
+        try:
+            self._queue.put_nowait(frame)
+        except queue.Full:
+            pass                          # drop frame if encoder is behind
+
+    def stop(self) -> Path:
+        self._queue.put(None)             # sentinel to end consumer
+        if self._thread:
+            self._thread.join(timeout=30)
+        if self._error:
+            raise self._error
+        return self.output_path
+
+
+# ── region selector (transparent draggable overlay) ─────────────────────────
+
+class RegionSelector:
+    """Full-screen transparent Tk overlay — drag to select capture region.
+
+    Returns {"left": x, "top": y, "width": w, "height": h} or None if cancelled.
+    Mirrors ScreenToGif's RegionSelection overlay window.
+    """
+
+    def __init__(self) -> None:
+        self.result: dict | None = None
+
+    def select(self) -> dict | None:
+        import tkinter as tk
+
+        root = tk.Tk()
+        root.attributes("-fullscreen", True)
+        root.attributes("-alpha", 0.25)
+        root.attributes("-topmost", True)
+        root.configure(bg="black")
+        root.overrideredirect(True)
+
+        canvas = tk.Canvas(root, cursor="crosshair", bg="grey20",
+                           highlightthickness=0)
+        canvas.pack(fill="both", expand=True)
+        canvas.create_text(root.winfo_screenwidth() // 2, 40,
+                           text="Drag to select the recording area.  ESC to cancel.",
+                           fill="white", font=("Segoe UI", 16))
+
+        rect_id = None
+        start: list[int] = [0, 0]
+
+        def on_press(e):
+            nonlocal rect_id
+            start[0], start[1] = e.x, e.y
+            if rect_id:
+                canvas.delete(rect_id)
+            rect_id = canvas.create_rectangle(e.x, e.y, e.x, e.y,
+                                               outline="#00E5FF", width=2, fill="")
+
+        def on_drag(e):
+            if rect_id:
+                canvas.coords(rect_id, start[0], start[1], e.x, e.y)
+
+        def on_release(e):
+            x1, y1 = min(start[0], e.x), min(start[1], e.y)
+            x2, y2 = max(start[0], e.x), max(start[1], e.y)
+            w, h = x2 - x1, y2 - y1
+            if w > 10 and h > 10:
+                self.result = {"left": x1, "top": y1, "width": w, "height": h}
+            root.destroy()
+
+        def on_escape(e):
+            root.destroy()
+
+        canvas.bind("<ButtonPress-1>", on_press)
+        canvas.bind("<B1-Motion>", on_drag)
+        canvas.bind("<ButtonRelease-1>", on_release)
+        root.bind("<Escape>", on_escape)
+        root.mainloop()
+        return self.result
+
+
+# ── recorder window ──────────────────────────────────────────────────────────
+
+class RecorderWindow:
+    """Floating control bar shown during recording.
+
+    Mirrors ScreenToGif's compact recorder toolbar:
+      ● REC / ■ STOP buttons
+      ● Live frame counter and elapsed time
+      ● FPS, cursor toggle, region info
+    """
+
+    def __init__(self, region: dict, fps: int, show_cursor: bool,
+                 output_path: Path, ffmpeg: Path,
+                 on_done: Callable[[Path], None],
+                 on_cancel: Callable[[], None]) -> None:
+        self.region = region
+        self.fps = fps
+        self.show_cursor = show_cursor
+        self.output_path = output_path
+        self.ffmpeg = ffmpeg
+        self.on_done = on_done
+        self.on_cancel = on_cancel
+
+        self._capture: ScreenCapture | None = None
+        self._encoder: VideoEncoder | None = None
+        self._recording = False
+        self._frame_count = 0
+        self._start_time = 0.0
+        self._error: str | None = None
+
+    def show(self) -> None:
+        import tkinter as tk
+        from tkinter import ttk
+
+        self._root = tk.Toplevel()
+        self._root.title("YTClipper Recorder")
+        self._root.attributes("-topmost", True)
+        self._root.resizable(False, False)
+        self._root.protocol("WM_DELETE_WINDOW", self._cancel)
+
+        try:
+            ttk.Style().theme_use("vista")
+        except Exception:
+            pass
+
+        pad = dict(padx=8, pady=4)
+        f = ttk.Frame(self._root, padding=12)
+        f.pack()
+
+        # region info
+        reg_text = (f"Region: {region['width']}×{region['height']} "
+                    f"@ ({region['left']}, {region['top']})")
+        ttk.Label(f, text=reg_text, font=("Segoe UI", 9)).grid(
+            row=0, column=0, columnspan=4, sticky="w")
+
+        # fps spinbox
+        ttk.Label(f, text="FPS:").grid(row=1, column=0, sticky="e", **pad)
+        self._fps_var = tk.StringVar(value=str(self.fps))
+        fps_spin = ttk.Spinbox(f, from_=1, to=60, textvariable=self._fps_var,
+                               width=5, state="normal")
+        fps_spin.grid(row=1, column=1, sticky="w", **pad)
+
+        # cursor checkbox
+        import tkinter as _tk
+        self._cursor_var = _tk.BooleanVar(value=self.show_cursor)
+        ttk.Checkbutton(f, text="Show cursor",
+                        variable=self._cursor_var).grid(
+            row=1, column=2, columnspan=2, sticky="w", **pad)
+
+        # status
+        self._status_var = tk.StringVar(value="Ready")
+        ttk.Label(f, textvariable=self._status_var,
+                  font=("Segoe UI", 9)).grid(row=2, column=0, columnspan=4, **pad)
+
+        # buttons
+        self._rec_btn = ttk.Button(f, text="⏺  Record", command=self._start_recording)
+        self._rec_btn.grid(row=3, column=0, columnspan=2, sticky="ew", **pad)
+        self._stop_btn = ttk.Button(f, text="⏹  Stop", command=self._stop_recording,
+                                    state="disabled")
+        self._stop_btn.grid(row=3, column=2, sticky="ew", **pad)
+        ttk.Button(f, text="Cancel", command=self._cancel).grid(
+            row=3, column=3, sticky="ew", **pad)
+
+        self._root.after(500, self._tick)
+
+    def _tick(self) -> None:
+        if self._recording:
+            elapsed = time.perf_counter() - self._start_time
+            m, s = divmod(int(elapsed), 60)
+            self._status_var.set(
+                f"Recording  {m:02d}:{s:02d}  —  {self._frame_count} frames")
+        try:
+            self._root.after(500, self._tick)
+        except Exception:
+            pass
+
+    def _start_recording(self) -> None:
+        try:
+            fps = int(self._fps_var.get())
+        except ValueError:
+            fps = self.fps
+        self.fps = fps
+        self.show_cursor = self._cursor_var.get()
+
+        self._encoder = VideoEncoder(self.output_path,
+                                     self.region["width"], self.region["height"],
+                                     self.fps)
+        self._encoder.start(self.ffmpeg)
+
+        frame_q: queue.Queue[Frame] = queue.Queue()
+
+        def on_frame(fr: Frame) -> None:
+            self._frame_count += 1
+            self._encoder.add_frame(fr)
+
+        def on_error(exc: Exception) -> None:
+            self._error = str(exc)
+            self._root.after(0, self._stop_recording)
+
+        self._capture = ScreenCapture(
+            self.region, self.fps, self.show_cursor, on_frame, on_error)
+        self._capture.start()
+        self._recording = True
+        self._start_time = time.perf_counter()
+        self._frame_count = 0
+
+        self._rec_btn.configure(state="disabled")
+        self._stop_btn.configure(state="normal")
+        self._status_var.set("Recording  00:00  —  0 frames")
+
+    def _stop_recording(self) -> None:
+        if not self._recording:
+            return
+        self._recording = False
+        self._rec_btn.configure(state="normal")
+        self._stop_btn.configure(state="disabled")
+        self._status_var.set("Saving…")
+        self._root.update()
+
+        def finish():
+            try:
+                self._capture.stop()
+                path = self._encoder.stop()
+                self._root.after(0, lambda: self._finish(path))
+            except Exception as exc:
+                self._root.after(0, lambda: self._fail(str(exc)))
+
+        threading.Thread(target=finish, daemon=True).start()
+
+    def _finish(self, path: Path) -> None:
+        self._status_var.set(f"Saved: {path.name}")
+        self._root.after(1200, self._root.destroy)
+        self.on_done(path)
+
+    def _fail(self, msg: str) -> None:
+        self._status_var.set(f"Error: {msg[:60]}")
+
+    def _cancel(self) -> None:
+        if self._recording:
+            self._stop_recording()
+        else:
+            try:
+                self._root.destroy()
+            except Exception:
+                pass
+            self.on_cancel()
+
+
+# ── public entry point ────────────────────────────────────────────────────────
+
+def launch_recorder(ffmpeg: Path, output_dir: Path,
+                    on_done: Callable[[Path], None],
+                    on_cancel: Callable[[], None],
+                    fps: int = 30,
+                    show_cursor: bool = True) -> None:
+    """
+    Open the region selector, then show the recorder control bar.
+    When recording stops, calls on_done(path_to_mp4).
+    If the user cancels at any point, calls on_cancel().
+
+    Designed to be called from the YTClipper GUI thread via root.after().
+    """
+    selector = RegionSelector()
+    region = selector.select()
+    if region is None:
+        on_cancel()
+        return
+
+    output_path = output_dir / f"recording_{int(time.time())}.mp4"
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    win = RecorderWindow(
+        region=region,
+        fps=fps,
+        show_cursor=show_cursor,
+        output_path=output_path,
+        ffmpeg=ffmpeg,
+        on_done=on_done,
+        on_cancel=on_cancel,
+    )
+    win.show()

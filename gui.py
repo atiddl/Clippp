@@ -166,6 +166,7 @@ class App:
         self.file_btn.pack(side=RIGHT)
 
         ttk.Button(btnrow, text="Add my commentary", command=self.commentary).pack(side=LEFT, padx=8)
+        ttk.Button(btnrow, text="🎥 Record screen", command=self.record_screen).pack(side=LEFT, padx=8)
 
         self.root.after(100, self._drain_queue)
         self.log_line(f"Clips are saved to: {self.out_var.get()}")
@@ -219,6 +220,36 @@ class App:
         if path:
             self.url_var.set(path)
             self.log_line(f"Using local file: {path}")
+
+    def record_screen(self) -> None:
+        """Open the region selector then the recorder toolbar.
+        When done, load the recorded file into the URL field ready to clip."""
+        from recorder import launch_recorder
+        from paths import require_ffmpeg
+
+        try:
+            ffmpeg, _ = require_ffmpeg()
+        except Exception as exc:
+            self.status_var.set(str(exc))
+            return
+
+        rec_dir = Path(self.out_var.get()) / "_recordings"
+
+        def on_done(path: Path) -> None:
+            self.url_var.set(str(path))
+            self.status_var.set(f"Recording ready: {path.name}  —  press Start to clip it.")
+            self.log_line(f"Recorded: {path}")
+
+        def on_cancel() -> None:
+            self.status_var.set("Recording cancelled.")
+
+        # Hide the main window briefly so it doesn't show in the region selector
+        self.root.withdraw()
+        self.root.after(200, lambda: _do_launch())
+
+        def _do_launch():
+            self.root.deiconify()
+            launch_recorder(ffmpeg, rec_dir, on_done, on_cancel)
 
     def open_output(self) -> None:
         folder = str(self.last_out_dir or self.out_var.get())
