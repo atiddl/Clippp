@@ -29,8 +29,8 @@ class App:
     def __init__(self, root) -> None:
         self.root = root
         root.title(APP_NAME)
-        root.minsize(560, 400)
-        root.geometry("700x460")
+        root.minsize(560, 420)
+        root.geometry("700x480")
 
         self.q: queue.Queue = queue.Queue()
         self.stop_flag = False
@@ -120,6 +120,24 @@ class App:
         self.cuts_text = Text(self.cuts_frame, height=4, wrap="word",
                               font=("Consolas", 9))
         self.cuts_text.pack(fill=X)
+
+        # ── Per-clip titles ──────────────────────────────────────────────
+        import tkinter as _tk3
+        self.use_titles_var = _tk3.BooleanVar(value=False)
+        titlesrow = ttk.Frame(outer)
+        titlesrow.pack(fill=X, pady=(0, 2))
+        ttk.Checkbutton(titlesrow, text="Custom title per clip (leave blank to use video title)",
+                        variable=self.use_titles_var,
+                        command=self._on_titles_toggle).pack(side=LEFT)
+
+        self.titles_frame = ttk.Frame(outer)
+        ttk.Label(self.titles_frame,
+                  text="One title per line. Line 1 = clip 1, line 2 = clip 2, etc.\n"
+                       "Leave a line blank to use the video title for that clip.",
+                  font=("Segoe UI", 8), foreground="#555").pack(anchor="w")
+        self.titles_text = Text(self.titles_frame, height=4, wrap="word",
+                                font=("Consolas", 9))
+        self.titles_text.pack(fill=X)
         self.status_var = StringVar(value="Ready.")
         self.status_lbl = ttk.Label(outer, textvariable=self.status_var, font=("Segoe UI", 10))
         self.status_lbl.pack(anchor="w")
@@ -176,8 +194,20 @@ class App:
     def _on_cuts_toggle(self) -> None:
         if self.use_cuts_var.get():
             self.cuts_frame.pack(fill=X, pady=(0, 4), before=self.status_lbl)
+            self.root.geometry("700x640")
         else:
             self.cuts_frame.pack_forget()
+            h = 640 if self.use_titles_var.get() else 480
+            self.root.geometry(f"700x{h}")
+
+    def _on_titles_toggle(self) -> None:
+        if self.use_titles_var.get():
+            self.titles_frame.pack(fill=X, pady=(0, 4), before=self.status_lbl)
+            self.root.geometry("700x640")
+        else:
+            self.titles_frame.pack_forget()
+            h = 640 if self.use_cuts_var.get() else 480
+            self.root.geometry(f"700x{h}")
 
     def use_local_file(self) -> None:
         path = filedialog.askopenfilename(
@@ -232,6 +262,12 @@ class App:
             except ValueError as exc:
                 self.status_var.set(str(exc))
                 return
+        # per-clip titles (if enabled)
+        self._clip_titles = None
+        if self.use_titles_var.get():
+            raw_titles = self.titles_text.get("1.0", END)
+            # split by newline; keep blank lines as empty strings (fall back to video title)
+            self._clip_titles = [line.rstrip() for line in raw_titles.splitlines()]
         self.stop_flag = False
         self.bar["value"] = 0
         self.start_btn.configure(state="disabled")
@@ -244,7 +280,8 @@ class App:
                                       Path(self.out_var.get()),
                                       self.sub_var.get(),
                                       self.sub_model_var.get(),
-                                      self._cuts), daemon=True)
+                                      self._cuts,
+                                      self._clip_titles), daemon=True)
         self.worker.start()
 
     def commentary(self) -> None:
@@ -273,7 +310,7 @@ class App:
 
     def _work(self, target: str, clip_len: int, res: str, out_base: Path,
               do_subtitles: bool = False, sub_model: str = "tiny",
-              cuts=None) -> None:
+              cuts=None, clip_titles=None) -> None:
         def send(*msg):
             self.q.put(msg)
         try:
@@ -318,6 +355,7 @@ class App:
                                sub_model=sub_model,
                                url="" if is_file else target,
                                cuts=cuts,
+                               clip_titles=clip_titles,
                                **{**self.look, "headline": self.look["headline"] or title})
 
             if not is_file:

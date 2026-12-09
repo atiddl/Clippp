@@ -193,7 +193,8 @@ def make_clips(ffmpeg: Path, ffprobe: Path, src: Path, out_dir: Path, *,
                sub_language: str | None = None, layout: str = "zoom",
                headline: str = "", url: str = "",
                skip_start: float = 0, skip_end: float = 0, on_stage=None,
-               cuts: list[tuple[float, float]] | None = None) -> list[Path]:
+               cuts: list[tuple[float, float]] | None = None,
+               clip_titles: list[str] | None = None) -> list[Path]:
     from subtitler import build_ass, load_model, transcribe
 
     # ── language resolution ────────────────────────────────────────────────
@@ -262,8 +263,12 @@ def make_clips(ffmpeg: Path, ffprobe: Path, src: Path, out_dir: Path, *,
             if model and not words:
                 log(f"No speech recognised in clip {i}.")
             part = f"PART {i}/{len(plan)}" if len(plan) > 1 else ""
+            # per-clip title overrides the global headline; fall back to video title
+            clip_head = (clip_titles[i - 1].strip()
+                         if clip_titles and i - 1 < len(clip_titles) and clip_titles[i - 1].strip()
+                         else headline)
             (tmp / "subs.ass").write_text(
-                build_ass(words, headline, part, length, layout), encoding="utf-8")
+                build_ass(words, clip_head, part, length, layout), encoding="utf-8")
             log(f"Clip {i}/{len(plan)} rendering...")
             dst = out_dir / f"clip_{i:03d}.mp4"
             render_clip(ffmpeg, src, dst, start, length, out_w=out_w, out_h=out_h, fps=fps,
