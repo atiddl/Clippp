@@ -316,56 +316,97 @@ class RecorderWindow:
 
     def show(self) -> None:
         import tkinter as tk
-        from tkinter import ttk
+
+        BG       = "#1e1e1e"
+        BTN_REC  = "#c0392b"   # red
+        BTN_STOP = "#2ecc71"   # green
+        BTN_CAN  = "#555555"   # grey
+        FG       = "#ffffff"
+        FG_DIM   = "#aaaaaa"
+        FONT     = ("Segoe UI", 11)
+        FONT_BIG = ("Segoe UI", 13, "bold")
+        FONT_SML = ("Segoe UI", 9)
 
         self._root = tk.Toplevel(self._master) if self._master else tk.Tk()
-        self._root.title("YTClipper Recorder")
+        self._root.title("YTClipper — Screen Recorder")
         self._root.attributes("-topmost", True)
         self._root.resizable(False, False)
+        self._root.configure(bg=BG)
         self._root.protocol("WM_DELETE_WINDOW", self._cancel)
 
-        try:
-            ttk.Style().theme_use("vista")
-        except Exception:
-            pass
+        def label(parent, text, font=FONT, fg=FG, **kw):
+            return tk.Label(parent, text=text, font=font, fg=fg, bg=BG, **kw)
 
-        pad = dict(padx=8, pady=4)
-        f = ttk.Frame(self._root, padding=12)
-        f.pack()
+        def btn(parent, text, color, cmd, state="normal"):
+            b = tk.Button(parent, text=text, font=FONT_BIG,
+                          bg=color, fg=FG, activebackground=color,
+                          activeforeground=FG, relief="flat",
+                          cursor="hand2", padx=16, pady=10,
+                          state=state, command=cmd,
+                          disabledforeground="#888888")
+            return b
 
-        # region info
-        reg_text = (f"Region: {region['width']}×{region['height']} "
-                    f"@ ({region['left']}, {region['top']})")
-        ttk.Label(f, text=reg_text, font=("Segoe UI", 9)).grid(
-            row=0, column=0, columnspan=4, sticky="w")
+        pad = dict(padx=10, pady=5)
 
-        # fps spinbox
-        ttk.Label(f, text="FPS:").grid(row=1, column=0, sticky="e", **pad)
+        # ── title bar ──────────────────────────────────────────────────
+        tk.Frame(self._root, bg="#111111", height=4).pack(fill="x")
+        label(self._root, "🎥  Screen Recorder", font=("Segoe UI", 14, "bold"),
+              fg="#00E5FF").pack(anchor="w", padx=16, pady=(10, 2))
+
+        # ── region info ────────────────────────────────────────────────
+        reg_text = (f"Region  {self.region['width']} × {self.region['height']} px"
+                    f"   at  ({self.region['left']}, {self.region['top']})")
+        label(self._root, reg_text, font=FONT_SML, fg=FG_DIM).pack(
+            anchor="w", padx=16, pady=(0, 8))
+
+        tk.Frame(self._root, bg="#333333", height=1).pack(fill="x", padx=12)
+
+        # ── settings row ───────────────────────────────────────────────
+        row = tk.Frame(self._root, bg=BG)
+        row.pack(fill="x", padx=16, pady=10)
+
+        label(row, "FPS:").pack(side="left")
         self._fps_var = tk.StringVar(value=str(self.fps))
-        fps_spin = ttk.Spinbox(f, from_=1, to=60, textvariable=self._fps_var,
-                               width=5, state="normal")
-        fps_spin.grid(row=1, column=1, sticky="w", **pad)
+        fps_spin = tk.Spinbox(row, from_=1, to=60, textvariable=self._fps_var,
+                              width=4, font=FONT, bg="#2d2d2d", fg=FG,
+                              buttonbackground="#444", relief="flat",
+                              insertbackground=FG)
+        fps_spin.pack(side="left", padx=(4, 20))
 
-        # cursor checkbox
-        import tkinter as _tk
-        self._cursor_var = _tk.BooleanVar(value=self.show_cursor)
-        ttk.Checkbutton(f, text="Show cursor",
-                        variable=self._cursor_var).grid(
-            row=1, column=2, columnspan=2, sticky="w", **pad)
+        self._cursor_var = tk.BooleanVar(value=self.show_cursor)
+        tk.Checkbutton(row, text="Show cursor", variable=self._cursor_var,
+                       font=FONT, bg=BG, fg=FG, activebackground=BG,
+                       activeforeground=FG, selectcolor="#444",
+                       relief="flat").pack(side="left")
 
-        # status
-        self._status_var = tk.StringVar(value="Ready")
-        ttk.Label(f, textvariable=self._status_var,
-                  font=("Segoe UI", 9)).grid(row=2, column=0, columnspan=4, **pad)
+        # ── status ─────────────────────────────────────────────────────
+        self._status_var = tk.StringVar(value="Ready to record")
+        self._status_lbl = label(self._root, "", font=("Segoe UI", 12, "bold"),
+                                 fg="#00E5FF")
+        self._status_lbl.pack(anchor="w", padx=16, pady=(0, 8))
+        self._status_lbl.config(textvariable=self._status_var)
 
-        # buttons
-        self._rec_btn = ttk.Button(f, text="⏺  Record", command=self._start_recording)
-        self._rec_btn.grid(row=3, column=0, columnspan=2, sticky="ew", **pad)
-        self._stop_btn = ttk.Button(f, text="⏹  Stop", command=self._stop_recording,
-                                    state="disabled")
-        self._stop_btn.grid(row=3, column=2, sticky="ew", **pad)
-        ttk.Button(f, text="Cancel", command=self._cancel).grid(
-            row=3, column=3, sticky="ew", **pad)
+        # ── buttons ────────────────────────────────────────────────────
+        brow = tk.Frame(self._root, bg=BG)
+        brow.pack(fill="x", padx=12, pady=(0, 14))
+
+        self._rec_btn = btn(brow, "⏺  RECORD", BTN_REC, self._start_recording)
+        self._rec_btn.pack(side="left", padx=4, fill="x", expand=True)
+
+        self._stop_btn = btn(brow, "⏹  STOP", BTN_STOP, self._stop_recording,
+                             state="disabled")
+        self._stop_btn.pack(side="left", padx=4, fill="x", expand=True)
+
+        btn(brow, "✕  Cancel", BTN_CAN, self._cancel).pack(
+            side="left", padx=4, fill="x", expand=True)
+
+        # centre on screen
+        self._root.update_idletasks()
+        w = self._root.winfo_width()
+        h = self._root.winfo_height()
+        sw = self._root.winfo_screenwidth()
+        sh = self._root.winfo_screenheight()
+        self._root.geometry(f"+{(sw - w) // 2}+{(sh - h) // 2}")
 
         self._root.after(500, self._tick)
 
@@ -410,16 +451,16 @@ class RecorderWindow:
         self._start_time = time.perf_counter()
         self._frame_count = 0
 
-        self._rec_btn.configure(state="disabled")
-        self._stop_btn.configure(state="normal")
+        self._rec_btn.configure(state="disabled", bg="#6b1a14")
+        self._stop_btn.configure(state="normal", bg="#2ecc71")
         self._status_var.set("Recording  00:00  —  0 frames")
 
     def _stop_recording(self) -> None:
         if not self._recording:
             return
         self._recording = False
-        self._rec_btn.configure(state="normal")
-        self._stop_btn.configure(state="disabled")
+        self._rec_btn.configure(state="normal", bg="#c0392b")
+        self._stop_btn.configure(state="disabled", bg="#1a5c3a")
         self._status_var.set("Saving…")
         self._root.update()
 
