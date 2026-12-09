@@ -222,17 +222,13 @@ class App:
             self.log_line(f"Using local file: {path}")
 
     def record_screen(self) -> None:
-        """Open the region selector then the recorder toolbar.
-        When done, load the recorded file into the URL field ready to clip."""
         from recorder import launch_recorder
         from paths import require_ffmpeg
-
         try:
             ffmpeg, _ = require_ffmpeg()
         except Exception as exc:
             self.status_var.set(str(exc))
             return
-
         rec_dir = Path(self.out_var.get()) / "_recordings"
 
         def on_done(path: Path) -> None:
@@ -243,13 +239,7 @@ class App:
         def on_cancel() -> None:
             self.status_var.set("Recording cancelled.")
 
-        # Hide the main window briefly so it doesn't show in the region selector
-        self.root.withdraw()
-        self.root.after(200, lambda: _do_launch())
-
-        def _do_launch():
-            self.root.deiconify()
-            launch_recorder(ffmpeg, rec_dir, on_done, on_cancel)
+        launch_recorder(ffmpeg, rec_dir, on_done, on_cancel, master=self.root)
 
     def open_output(self) -> None:
         folder = str(self.last_out_dir or self.out_var.get())

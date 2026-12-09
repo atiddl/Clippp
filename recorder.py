@@ -223,20 +223,29 @@ class RegionSelector:
     def __init__(self) -> None:
         self.result: dict | None = None
 
-    def select(self) -> dict | None:
+    def select(self, master=None) -> dict | None:
         import tkinter as tk
 
-        root = tk.Tk()
-        root.attributes("-fullscreen", True)
-        root.attributes("-alpha", 0.25)
-        root.attributes("-topmost", True)
-        root.configure(bg="black")
-        root.overrideredirect(True)
+        if master is not None:
+            root = tk.Toplevel(master)
+        else:
+            root = tk.Tk()
 
-        canvas = tk.Canvas(root, cursor="crosshair", bg="grey20",
+        sw = root.winfo_screenwidth()
+        sh = root.winfo_screenheight()
+
+        root.geometry(f"{sw}x{sh}+0+0")
+        root.attributes("-topmost", True)
+        root.attributes("-alpha", 0.3)
+        root.overrideredirect(True)
+        root.configure(bg="black")
+        root.lift()
+        root.focus_force()
+
+        canvas = tk.Canvas(root, cursor="crosshair", bg="grey15",
                            highlightthickness=0)
-        canvas.pack(fill="both", expand=True)
-        canvas.create_text(root.winfo_screenwidth() // 2, 40,
+        canvas.place(x=0, y=0, width=sw, height=sh)
+        canvas.create_text(sw // 2, 50,
                            text="Drag to select the recording area.  ESC to cancel.",
                            fill="white", font=("Segoe UI", 16))
 
@@ -270,25 +279,25 @@ class RegionSelector:
         canvas.bind("<B1-Motion>", on_drag)
         canvas.bind("<ButtonRelease-1>", on_release)
         root.bind("<Escape>", on_escape)
-        root.mainloop()
+
+        if master is not None:
+            root.wait_window(root)
+        else:
+            root.mainloop()
+
         return self.result
 
 
 # ── recorder window ──────────────────────────────────────────────────────────
 
 class RecorderWindow:
-    """Floating control bar shown during recording.
-
-    Mirrors ScreenToGif's compact recorder toolbar:
-      ● REC / ■ STOP buttons
-      ● Live frame counter and elapsed time
-      ● FPS, cursor toggle, region info
-    """
+    """Floating control bar shown during recording."""
 
     def __init__(self, region: dict, fps: int, show_cursor: bool,
                  output_path: Path, ffmpeg: Path,
                  on_done: Callable[[Path], None],
-                 on_cancel: Callable[[], None]) -> None:
+                 on_cancel: Callable[[], None],
+                 master=None) -> None:
         self.region = region
         self.fps = fps
         self.show_cursor = show_cursor
@@ -296,6 +305,7 @@ class RecorderWindow:
         self.ffmpeg = ffmpeg
         self.on_done = on_done
         self.on_cancel = on_cancel
+        self._master = master
 
         self._capture: ScreenCapture | None = None
         self._encoder: VideoEncoder | None = None
@@ -308,7 +318,7 @@ class RecorderWindow:
         import tkinter as tk
         from tkinter import ttk
 
-        self._root = tk.Toplevel()
+        self._root = tk.Toplevel(self._master) if self._master else tk.Tk()
         self._root.title("YTClipper Recorder")
         self._root.attributes("-topmost", True)
         self._root.resizable(False, False)
@@ -448,16 +458,18 @@ def launch_recorder(ffmpeg: Path, output_dir: Path,
                     on_done: Callable[[Path], None],
                     on_cancel: Callable[[], None],
                     fps: int = 30,
-                    show_cursor: bool = True) -> None:
+                    show_cursor: bool = True,
+                    master=None) -> None:
     """
     Open the region selector, then show the recorder control bar.
     When recording stops, calls on_done(path_to_mp4).
     If the user cancels at any point, calls on_cancel().
 
-    Designed to be called from the YTClipper GUI thread via root.after().
+    Pass master=root when calling from inside a Tk app so Toplevel is used
+    instead of a conflicting second Tk() root.
     """
     selector = RegionSelector()
-    region = selector.select()
+    region = selector.select(master=master)
     if region is None:
         on_cancel()
         return
@@ -473,5 +485,6 @@ def launch_recorder(ffmpeg: Path, output_dir: Path,
         ffmpeg=ffmpeg,
         on_done=on_done,
         on_cancel=on_cancel,
+        master=master,
     )
     win.show()
