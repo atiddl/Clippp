@@ -162,6 +162,9 @@ class VideoEncoder:
     def start(self, ffmpeg: Path) -> None:
         self._error = None
         self.output_path.parent.mkdir(parents=True, exist_ok=True)
+        # libx264 requires width and height divisible by 2 — round up if needed
+        w = self.width  + (self.width  % 2)
+        h = self.height + (self.height % 2)
         # FFmpeg reads raw RGB24 frames from stdin
         cmd = [
             str(ffmpeg), "-y", "-hide_banner", "-loglevel", "error",
@@ -170,6 +173,7 @@ class VideoEncoder:
             "-pix_fmt", "rgb24",
             "-r", str(self.fps),
             "-i", "pipe:0",
+            "-vf", f"pad={w}:{h}:0:0:black",
             "-vcodec", "libx264", "-preset", "veryfast", "-crf", "18",
             "-pix_fmt", "yuv420p",
             "-movflags", "+faststart",
