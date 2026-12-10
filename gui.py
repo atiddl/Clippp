@@ -168,6 +168,12 @@ class App:
         ttk.Button(btnrow, text="Add my commentary", command=self.commentary).pack(side=LEFT, padx=8)
         ttk.Button(btnrow, text="🎥 Record screen", command=self.record_screen).pack(side=LEFT, padx=8)
 
+        # ── second button row ──────────────────────────────────────────
+        btnrow2 = ttk.Frame(outer)
+        btnrow2.pack(fill=X, pady=(4, 0))
+        ttk.Button(btnrow2, text="⬇ Download only", command=self.download_only).pack(side=LEFT)
+        ttk.Button(btnrow2, text="📝 Transcribe only", command=self.transcribe_only).pack(side=LEFT, padx=8)
+
         self.root.after(100, self._drain_queue)
         self.log_line(f"Clips are saved to: {self.out_var.get()}")
 
@@ -397,6 +403,220 @@ class App:
             import traceback
             send("failed", "Unexpected error:\n" + traceback.format_exc()[-1500:])
 
+    # ---------- download only ----------
+
+    def download_only(self) -> None:
+        if self.worker and self.worker.is_alive():
+            return
+        target = self.url_var.get().strip().strip('"')
+        if not target:
+            self.status_var.set("Please paste a YouTube URL first.")
+            return
+        if Path(target).is_file():
+            self.status_var.set("Already a local file — nothing to download.")
+            return
+        self.stop_flag = False
+        self.bar["value"] = 0
+        self.start_btn.configure(state="disabled")
+        self.file_btn.configure(state="disabled")
+        self.stop_btn.configure(state="normal")
+        self.status_var.set("Downloading…")
+
+        def work():
+            try:
+                ffmpeg, _ = require_ffmpeg()
+                tmp = Path(self.out_var.get()) / "_temp"
+                max_h = 1080 if self.res_var.get() == "1080p" else 720
+
+                def dl_status(text):
+                    self.q.put(("status", text[:80]))
+                    found = re.search(r"([\d.]+)%", text)
+                    if found:
+                        self.q.put(("bar", float(found[1])))
+
+                src, title = download_video(target, tmp, max_h, ffmpeg.parent,
+                                            on_status=dl_status,
+                                            should_stop=lambda: self.stop_flag)
+                self.q.put(("log", f"Downloaded: {src}"))
+                self.q.put(("log", f"Title: {title}"))
+                self.q.put(("done_dl", str(src)))
+            except Cancelled:
+                self.q.put(("cancelled",))
+            except (ToolMissing, DownloadFailed) as exc:
+                self.q.put(("failed", str(exc)))
+            except Exception:
+                import traceback
+                self.q.put(("failed", traceback.format_exc()[-1000:]))
+
+        self.worker = threading.Thread(target=work, daemon=True)
+        self.worker.start()
+
+    # ---------- transcribe only ----------
+
+    def transcribe_only(self) -> None:
+        if self.worker and self.worker.is_alive():
+            return
+        target = self.url_var.get().strip().strip('"')
+        if not target:
+            self.status_var.set("Please paste a YouTube URL or choose a local file first.")
+            return
+        self.stop_flag = False
+        self.bar["value"] = 0
+        self.start_btn.configure(state="disabled")
+        self.file_btn.configure(state="disabled")
+        self.stop_btn.configure(state="normal")
+        self.status_var.set("Preparing transcription…")
+
+        lang_map = {"english": "en", "oromo": "om", "arabic": "ar",
+                    "french": "fr", "spanish": "es", "portuguese": "pt",
+                    "swahili": "sw", "somali": "so"}
+        language = lang_map.get(self.lang_var.get())
+        model_size = self.sub_model_var.get()
+
+        def work():
+            try:
+                ffmpeg, ffprobe = require_ffmpeg()
+                is_file = Path(target).is_file()
+
+                if is_file:
+                    src = Path(target)
+                    self.q.put(("log", f"Using local file: {src.name}"))
+                else:
+                    self.q.put(("status", "Downloading for transcription…"))
+                    tmp = Path(self.out_var.get()) / "_temp"
+                    max_h = 720  # low res is fine for audio
+
+                    def dl_status(text):
+                        self.q.put(("status", text[:80]))
+                        found = re.search(r"([\d.]+)%", text)
+                        if found:
+                            self.q.put(("bar", float(found[1])))
+
+                    src, _ = download_video(target, tmp, max_h, ffmpeg.parent,
+                                            on_status=dl_status,
+                                            should_stop=lambda: self.stop_flag)
+
+                self.q.put(("status", "Loading speech model…"))
+                self.q.put(("bar", 10))
+
+                from subtitler import load_model, transcribe
+                import tempfile, shutil
+                from paths import resource_path
+
+                model = load_model(model_size, 2)
+
+                # probe duration to split into chunks the same way processor does
+                import json, subprocess
+                res = subprocess.run(
+                    [str(ffprobe), "-v", "error", "-show_entries", "format=duration",
+                     "-of", "json", str(src)],
+                    capture_output=True, text=True, stdin=subprocess.DEVNULL)
+                duration = float(json.loads(res.stdout)["format"]["duration"])
+
+                self.q.put(("status", "Transcribing…"))
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    tmp_path = Path(tmp_dir)
+                    shutil.copytree(resource_path("fonts"), tmp_path / "fonts",
+                                    dirs_exist_ok=True)
+                    # transcribe in 10-min chunks to avoid RAM spikes
+                    chunk = 600.0
+                    all_words = []
+                    pos = 0.0
+                    chunk_num = 0
+                    total_chunks = max(1, int(duration / chunk) + 1)
+                    while pos < duration and not self.stop_flag:
+                        chunk_num += 1
+                        length = min(chunk, duration - pos)
+                        self.q.put(("status",
+                                    f"Transcribing {chunk_num}/{total_chunks}…"))
+                        self.q.put(("bar", (pos / duration) * 90))
+                        words = transcribe(ffmpeg, src, pos, length, model,
+                                           tmp_path, language,
+                                           lambda: self.stop_flag)
+                        # adjust timestamps to be absolute
+                        for w in words:
+                            w.start += pos
+                            w.end   += pos
+                        all_words.extend(words)
+                        pos += chunk
+
+                if self.stop_flag:
+                    self.q.put(("cancelled",))
+                    return
+
+                self.q.put(("bar", 100))
+                self.q.put(("transcript", all_words))
+            except Cancelled:
+                self.q.put(("cancelled",))
+            except Exception:
+                import traceback
+                self.q.put(("failed", traceback.format_exc()[-1500:]))
+
+        self.worker = threading.Thread(target=work, daemon=True)
+        self.worker.start()
+
+    def _show_transcript_window(self, words) -> None:
+        import tkinter as tk
+
+        win = tk.Toplevel(self.root)
+        win.title("Transcript")
+        win.geometry("700x560")
+        win.minsize(500, 400)
+
+        try:
+            ttk.Style().theme_use("vista")
+        except Exception:
+            pass
+
+        # toolbar
+        bar = ttk.Frame(win)
+        bar.pack(fill=X, padx=10, pady=(10, 4))
+        ttk.Label(bar, text=f"{len(words)} words transcribed",
+                  font=("Segoe UI", 10)).pack(side=LEFT)
+
+        def copy_all():
+            text = transcript_box.get("1.0", END).strip()
+            win.clipboard_clear()
+            win.clipboard_append(text)
+            copy_btn.configure(text="✓ Copied!")
+            win.after(1500, lambda: copy_btn.configure(text="📋 Copy all"))
+
+        copy_btn = ttk.Button(bar, text="📋 Copy all", command=copy_all)
+        copy_btn.pack(side=RIGHT)
+
+        ttk.Label(bar, text="  Format:").pack(side=RIGHT)
+        fmt_var = StringVar(value="text")
+        fmt_cb = ttk.Combobox(bar, textvariable=fmt_var,
+                              values=("text", "timestamps"),
+                              state="readonly", width=11)
+        fmt_cb.pack(side=RIGHT, padx=(0, 4))
+
+        # transcript text box
+        transcript_box = Text(win, wrap="word", font=("Segoe UI", 11),
+                              padx=10, pady=8)
+        sb = ttk.Scrollbar(win, command=transcript_box.yview)
+        transcript_box.configure(yscrollcommand=sb.set)
+        sb.pack(side=RIGHT, fill="y")
+        transcript_box.pack(fill=BOTH, expand=True, padx=(10, 0), pady=(0, 10))
+
+        def render(fmt):
+            transcript_box.configure(state="normal")
+            transcript_box.delete("1.0", END)
+            if fmt == "timestamps":
+                for w in words:
+                    m_s, s_s = divmod(w.start, 60)
+                    m_e, s_e = divmod(w.end,   60)
+                    transcript_box.insert(END,
+                        f"[{int(m_s):02d}:{s_s:05.2f} → {int(m_e):02d}:{s_e:05.2f}]  {w.text}\n")
+            else:
+                # plain text — group into sentences by punctuation
+                text = " ".join(w.text.strip() for w in words if w.text.strip())
+                transcript_box.insert(END, text)
+            transcript_box.configure(state="disabled")
+
+        fmt_var.trace_add("write", lambda *_: render(fmt_var.get()))
+        render("text")
+
     # ---------- queue pump (runs on the Tk thread) ----------
 
     def _drain_queue(self) -> None:
@@ -424,6 +644,16 @@ class App:
                     self.bar["value"] = 100
                     self.last_out_dir = Path(msg[2])
                     self._finish()
+                elif kind == "done_dl":
+                    self.log_line("Download complete.")
+                    self.status_var.set(f"Downloaded: {Path(msg[1]).name}")
+                    self.bar["value"] = 100
+                    self._finish()
+                elif kind == "transcript":
+                    self.status_var.set("Transcription done.")
+                    self.bar["value"] = 100
+                    self._finish()
+                    self._show_transcript_window(msg[1])
                 elif kind == "cancelled":
                     self.status_var.set("Cancelled.")
                     self.log_line("Cancelled by user.")
